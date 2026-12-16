@@ -1,0 +1,6 @@
+{
+  "name": "Realtime Search Scraper",
+  "description": "Mesin pencari berita dan publikasi ilmiah statis berbasis Google News RSS dan OpenAlex API dengan ekspansi konteks bilingual.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
