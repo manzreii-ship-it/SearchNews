@@ -544,7 +544,7 @@ export default function App() {
             Realtime Search Scraper &middot; Aplikasi statis tanpa backend &amp; tanpa database &middot; Google News RSS &amp; OpenAlex API
           </p>
           <a
-            href="/Realtime_Search_Scraper_GitHub_Pages.zip"
+            href={`${import.meta.env.BASE_URL}Realtime_Search_Scraper_GitHub_Pages.zip`}
             download="Realtime_Search_Scraper_GitHub_Pages.zip"
             className="inline-flex items-center gap-1.5 font-medium text-[#1E3A8A] hover:underline underline-offset-3 whitespace-nowrap"
           >
