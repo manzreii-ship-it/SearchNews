@@ -6,36 +6,30 @@
 
 ## Fitur Utama
 
-1. **Pencarian On-Demand & Pengambilan Per Batch (`25 / 50 / 75 / 100 DATA`)**
+1. **Pencarian On-Demand, Pengambilan Per Batch (`25 / 50 / 75 / 100 DATA / HAL`) & Paginasi Previous / Next**
    - Pencarian hanya dijalankan saat pengguna menekan tombol **SEARCH** (tidak ada crawler latar belakang, scheduler, atau database).
-   - Mendukung pilihan ukuran batch **25 DATA**, **50 DATA**, **75 DATA**, dan **100 DATA**, serta tombol **AMBIL BATCH BERIKUTNYA** untuk melanjutkan ke Batch 2, Batch 3, dan seterusnya tanpa mengulang item yang sudah tampil.
-   - Menggunakan paginasi nyata (`page` & `per-page` di OpenAlex API, serta antrean gelombang feed & edisi non-berulang `newsFeedCursor` di Google News RSS) dan menyimpan state batch terpisah per kategori (**SEMUA**, **BERITA**, **JURNAL / ARTIKEL ILMIAH**).
-   - Menggunakan `AbortController` dengan batas waktu (*timeout*), pembatasan permintaan paralel (*concurrency limit*), dan tombol **Batalkan**.
+   - Mendukung ukuran halaman **25**, **50**, **75**, dan **100 DATA**, serta navigasi **PREVIOUS | HALAMAN X / Y | NEXT** untuk berpindah halaman yang sudah dimuat atau mengambil batch data berikutnya secara nyata tanpa mengulang item halaman sebelumnya.
+   - Menggunakan paginasi nyata (`page` & `per-page` di OpenAlex API, serta antrean gelombang feed & edisi non-berulang `newsFeedCursor` di Google News RSS) dengan penyimpanan state sementara di `localStorage` browser agar data dan posisi halaman tidak hilang saat refresh.
+   - Menggunakan `AbortController` dengan batas waktu (*timeout*), jeda antar-gelombang RSS (`180ms`), *cooldown* adaptor HTTP 429, penghormatan `Retry-After`, dan tombol **Batalkan**.
 
-2. **Smart Context Expansion (Hybrid Lokal Indonesia & Inggris)**
-   - Memperluas kata kunci secara otomatis sebelum pencarian menggunakan pendekatan hybrid lokal di JavaScript:
-     - Kamus sinonim & konteks bilingual (Indonesia & Inggris).
-     - Analisis token dan normalisasi imbuhan sederhana.
-     - Pemetaan padanan istilah lintas bahasa dan variasi kognat.
-     - *Fallback* ke kata kunci asli + variasi kontekstual jika topik belum ada di kamus.
-   - Contoh: pencarian `conflict` otomatis diperluas ke `konflik`, `perang`, `konflik bersenjata`, `konflik militer`, `sengketa wilayah`, `geopolitik`, `war`, `armed conflict`, `military conflict`, `territorial dispute`, `geopolitical conflict`, `international conflict`, dan istilah terkait lainnya.
+2. **Export CSV & Export Excel (.XLSX) Per Halaman atau Seluruh Hasil**
+   - **EXPORT CSV**: Menghasilkan CSV berstandar RFC-4180 dengan **UTF-8 BOM** (`\uFEFF`) dan 11 kolom lengkap (`No`, `Judul`, `Kategori`, `Sumber`, `Penulis`, `Tanggal Publikasi`, `Tahun`, `DOI`, `URL`, `Deskripsi`, `Skor Relevansi`) sehingga karakter Indonesia terbaca rapi di Microsoft Excel, Google Sheets, dan LibreOffice.
+   - **EXPORT EXCEL (.XLSX)**: Menghasilkan workbook `.xlsx` rapi dengan lebar kolom teratur, metadata lengkap, dan tautan hyperlink aktif pada kolom URL & DOI.
+   - Mendukung pilihan cakupan **EXPORT HALAMAN INI** (hanya data pada halaman aktif, misalnya Halaman 2 = data 26–50) atau **EXPORT SELURUH HASIL TERKUMPUL**.
 
-3. **Filter Kategori & Isolasi State Batch**
-   - **SEMUA**: Menggabungkan hasil Google News RSS dan OpenAlex API.
-   - **BERITA**: Mengambil berita dari Google News RSS (prioritas berita Indonesia & berita internasional relevan).
-   - **JURNAL / ARTIKEL ILMIAH**: Mengambil publikasi akademik dari OpenAlex API.
-   - Masing-masing kategori memiliki state batch independen dan penyaringan ketat agar artikel jurnal tidak masuk ke tab Berita maupun sebaliknya.
+3. **Smart Context Expansion (Hybrid Lokal Indonesia & Inggris)**
+   - Memperluas kata kunci secara otomatis sebelum pencarian menggunakan pendekatan hybrid lokal di JavaScript (kamus sinonim ID/EN, analisis token, padanan kognat, dan *fallback*).
+   - Contoh: pencarian `conflict` otomatis diperluas ke `konflik`, `perang`, `konflik bersenjata`, `geopolitik`, `war`, `armed conflict`, dan istilah terkait lainnya.
 
-4. **Sistem Anti-Duplikat Lintas Batch**
-   - Menghapus hasil ganda baik dalam 1 batch maupun antar Batch 1, 2, 3... berdasarkan DOI ternormalisasi, GUID, URL kanonik (membersihkan parameter pelacakan `utm_*`, `fbclid`, `gclid`), dan kemiripan judul (`Jaccard >= 0.90`).
-   - Duplikat yang dilewati dilaporkan secara transparan pada status batch dan tidak dihitung sebagai hasil baru.
+4. **Filter Kategori & Isolasi State Batch**
+   - **SEMUA**, **BERITA**, dan **JURNAL / ARTIKEL ILMIAH** memiliki state batch dan deduplikasi independen serta penyaringan ketat.
 
-5. **Skor Relevansi (0–100)**
-   - Menghitung skor relevansi berdasarkan kecocokan kata kunci utama, sinonim, konteks, judul, deskripsi/abstrak, kesegaran berita, atau sitasi akademik, lalu mengurutkan hasil dari skor tertinggi.
+5. **Sistem Anti-Duplikat 5 Tingkat Lintas Batch & Halaman**
+   - Menghapus hasil ganda berdasarkan prioritas: (1) DOI, (2) GUID, (3) Canonical URL, (4) URL mentah ternormalisasi, dan (5) Kombinasi judul + tanggal / kemiripan judul (`Jaccard >= 0.90`).
+   - Pengurutan skor hanya diterapkan pada batch baru yang ditambahkan sehingga posisi halaman sebelumnya tetap stabil dan tidak pernah berulang di halaman berikutnya.
 
 6. **Keamanan & Desain Responsif**
    - Pencegahan XSS melalui sanitasi URL (`http://` / `https://`) dan rendering teks aman menggunakan DOM API (`textContent`).
-   - Tanpa API key rahasia di kode frontend.
    - Desain responsif untuk Android, iPhone, Tablet, dan Desktop.
 
 ---

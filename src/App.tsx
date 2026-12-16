@@ -3,13 +3,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useRef, useState } from 'react';
-import { Search, X, ExternalLink, Download, AlertTriangle } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Search,
+  X,
+  ExternalLink,
+  Download,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  FileSpreadsheet
+} from 'lucide-react';
+import {
+  clearLocalSearchState,
   expandQueryContext,
   fetchNextBatch,
   getBatchSessionOutcome,
+  loadLocalSearchState,
+  normalizeBatchSize,
   sanitizeText,
+  saveLocalSearchState,
   startBatchSearch,
   type BatchSearchOutcome,
   type BatchSize,
@@ -17,6 +30,11 @@ import {
   type FilterMode,
   type SearchResultItem
 } from './searchEngine';
+import {
+  downloadSearchExport,
+  type ExportFormat,
+  type ExportScope
+} from './exportUtils';
 
 const EXAMPLE_QUERIES = ['conflict', 'perang', 'AI', 'climate change', 'ekonomi'];
 const BATCH_OPTIONS: readonly BatchSize[] = [25, 50, 75, 100];
@@ -40,6 +58,9 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('ALL');
   const [batchSize, setBatchSize] = useState<BatchSize>(25);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [exportScope, setExportScope] = useState<ExportScope>('CURRENT_PAGE');
+  const [exportNotice, setExportNotice] = useState('');
   const [lastQuery, setLastQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -50,14 +71,52 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsTopRef = useRef<HTMLElement | null>(null);
+
+  // Pulihkan sesi lokal terakhir saat halaman dimuat ulang (tanpa database, cache browser sementara)
+  useEffect(() => {
+    const restored = loadLocalSearchState();
+    if (!restored || !restored.query) return;
+
+    const restoredFilter: FilterMode =
+      restored.filter === 'NEWS' || restored.filter === 'JOURNAL' ? restored.filter : 'ALL';
+    const restoredSize = normalizeBatchSize(restored.batchSize);
+    const existingOutcome = getBatchSessionOutcome(restored.query, restoredFilter);
+
+    setQuery(restored.query);
+    setLastQuery(restored.query);
+    setFilter(restoredFilter);
+    setBatchSize(restoredSize);
+    setPreviewContext(expandQueryContext(restored.query));
+
+    if (existingOutcome) {
+      const maxPage = Math.max(1, Math.ceil(existingOutcome.items.length / restoredSize));
+      setCurrentPage(Math.min(Math.max(1, restored.currentPage || 1), maxPage));
+      setOutcome(existingOutcome);
+    }
+  }, []);
+
+  // Sinkronkan perubahan state hasil & halaman ke penyimpanan lokal sementara
+  useEffect(() => {
+    if (!lastQuery || !outcome) return;
+    saveLocalSearchState({
+      query: lastQuery,
+      filter,
+      batchSize,
+      currentPage
+    });
+  }, [lastQuery, filter, batchSize, currentPage, outcome]);
 
   function handleReset() {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
+    clearLocalSearchState();
     setQuery('');
     setLastQuery('');
+    setCurrentPage(1);
+    setExportNotice('');
     setIsLoading(false);
     setIsLoadingMore(false);
     setValidationMsg('');
@@ -81,7 +140,9 @@ export default function App() {
 
     setValidationMsg('');
     setFatalError('');
+    setExportNotice('');
     setLastQuery(cleaned);
+    setCurrentPage(1);
 
     if (abortRef.current) {
       abortRef.current.abort();
@@ -115,6 +176,7 @@ export default function App() {
         return;
       }
 
+      setCurrentPage(1);
       setOutcome(result);
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
@@ -126,8 +188,30 @@ export default function App() {
     }
   }
 
-  async function handleFetchNextBatch() {
-    if (!lastQuery || isLoading || isLoadingMore) return;
+  function scrollToResultsTop() {
+    resultsTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function handlePreviousPage() {
+    if (!outcome || isLoading || isLoadingMore) return;
+    if (currentPage <= 1) return;
+    setCurrentPage((prev) => Math.max(1, prev - 1));
+    setExportNotice('');
+    scrollToResultsTop();
+  }
+
+  async function handleNextPage() {
+    if (!outcome || !lastQuery || isLoading || isLoadingMore) return;
+
+    const totalLoadedPages = Math.max(1, Math.ceil(outcome.items.length / batchSize));
+    if (currentPage < totalLoadedPages) {
+      setCurrentPage(currentPage + 1);
+      setExportNotice('');
+      scrollToResultsTop();
+      return;
+    }
+
+    if (!outcome.hasMore) return;
 
     if (abortRef.current) {
       abortRef.current.abort();
@@ -137,6 +221,7 @@ export default function App() {
 
     setIsLoadingMore(true);
     setFatalError('');
+    setExportNotice('');
 
     try {
       const result = await fetchNextBatch(lastQuery, filter, batchSize, controller.signal);
@@ -145,14 +230,26 @@ export default function App() {
       abortRef.current = null;
       setIsLoadingMore(false);
       setOutcome(result);
+
+      const nextLoadedPages = Math.max(1, Math.ceil(result.items.length / batchSize));
+      if (nextLoadedPages > currentPage) {
+        setCurrentPage(currentPage + 1);
+        scrollToResultsTop();
+      }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         setIsLoadingMore(false);
         return;
       }
       setIsLoadingMore(false);
-      setFatalError(err instanceof Error ? err.message : 'Terjadi kesalahan jaringan saat mengambil batch berikutnya.');
+      setFatalError(err instanceof Error ? err.message : 'Terjadi kesalahan jaringan saat mengambil data berikutnya.');
     }
+  }
+
+  function handlePageSizeChange(nextSize: BatchSize) {
+    setBatchSize(nextSize);
+    setCurrentPage(1);
+    setExportNotice('');
   }
 
   function handleSubmit(e: React.FormEvent) {
@@ -168,7 +265,9 @@ export default function App() {
     }
     setIsLoading(false);
     setIsLoadingMore(false);
+    setExportNotice('');
     setFilter(nextFilter);
+    setCurrentPage(1);
 
     if (lastQuery) {
       setFatalError('');
@@ -203,10 +302,45 @@ export default function App() {
     }
   }
 
+  function handleExport(format: ExportFormat) {
+    if (!outcome || outcome.items.length === 0) return;
+    const totalLoaded = Math.max(1, Math.ceil(outcome.items.length / batchSize));
+    const safePg = Math.min(currentPage, totalLoaded);
+    const startIdx = (safePg - 1) * batchSize;
+    const pageSlice = outcome.items.slice(startIdx, startIdx + batchSize);
+
+    const itemsToExport = exportScope === 'CURRENT_PAGE' ? pageSlice : outcome.items;
+    const startNum = exportScope === 'CURRENT_PAGE' ? startIdx + 1 : 1;
+
+    const filename = downloadSearchExport({
+      items: itemsToExport,
+      query: lastQuery || query || 'pencarian',
+      scope: exportScope,
+      pageNumber: safePg,
+      format,
+      startNumber: startNum
+    });
+    setExportNotice(
+      `Berhasil mengekspor ${itemsToExport.length} baris ke ${filename} (${
+        exportScope === 'CURRENT_PAGE' ? `Halaman ${safePg}` : 'Seluruh hasil terkumpul'
+      }).`
+    );
+  }
+
+  const totalItems = outcome?.items.length ?? 0;
+  const totalLoadedPages = Math.max(1, Math.ceil(totalItems / batchSize));
+  const safePage = Math.min(currentPage, totalLoadedPages);
+  const pageStartIdx = (safePage - 1) * batchSize;
+  const pageEndIdx = Math.min(totalItems, pageStartIdx + batchSize);
+  const visibleItems = outcome ? outcome.items.slice(pageStartIdx, pageEndIdx) : [];
+
+  const canGoPrev = safePage > 1 && !isLoading && !isLoadingMore;
+  const canGoNext = Boolean(outcome && (safePage < totalLoadedPages || outcome.hasMore) && !isLoading && !isLoadingMore);
+
   const partialWarning =
     outcome && (outcome.newsError || outcome.journalError) && outcome.items.length > 0
       ? outcome.newsError && outcome.journalError
-        ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex API): Gagal (${outcome.journalError}). Menampilkan hasil tersimpan dari batch sebelumnya.`
+        ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex API): Gagal (${outcome.journalError}). Menampilkan hasil tersimpan dari pengambilan sebelumnya.`
         : outcome.newsError
           ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex): Berhasil (${outcome.journalCount} hasil).`
           : `Status Sumber — Jurnal (OpenAlex API): Gagal (${outcome.journalError}) · Berita (Google News RSS): Berhasil (${outcome.newsCount} hasil).`
@@ -275,7 +409,7 @@ export default function App() {
                     setQuery(e.target.value);
                     if (validationMsg) setValidationMsg('');
                   }}
-                  placeholder="Ketik kata kunci, misal: conflict, AI, climate change, ekonomi..."
+                  placeholder="Ketik kata kunci, misal: conflict, ekonomi, perang, teknologi..."
                   autoComplete="off"
                   maxLength={160}
                   className="w-full min-h-[48px] pl-11 pr-10 py-3 bg-transparent text-[16px] text-[#18181B] placeholder:text-[#71717A] focus:outline-none [&::-webkit-search-cancel-button]:appearance-none"
@@ -297,19 +431,19 @@ export default function App() {
 
               <div className="flex items-stretch gap-2.5 shrink-0">
                 <label htmlFor="batch-size-select" className="sr-only">
-                  Jumlah data per batch
+                  Ukuran halaman (data per halaman)
                 </label>
                 <select
                   id="batch-size-select"
-                  aria-label="Jumlah data per batch"
+                  aria-label="Ukuran halaman (data per halaman)"
                   value={batchSize}
-                  onChange={(e) => setBatchSize(Number(e.target.value) as BatchSize)}
+                  onChange={(e) => handlePageSizeChange(Number(e.target.value) as BatchSize)}
                   disabled={isLoading || isLoadingMore}
                   className="min-h-[48px] px-3.5 py-3 bg-white border border-[#CBC5B9] rounded-[10px] text-[13.5px] font-semibold text-[#18181B] whitespace-nowrap cursor-pointer focus:border-[#1E3A8A] focus:outline-none disabled:opacity-65"
                 >
                   {BATCH_OPTIONS.map((opt) => (
                     <option key={opt} value={opt}>
-                      {opt} DATA
+                      {opt} DATA / HAL
                     </option>
                   ))}
                 </select>
@@ -385,7 +519,7 @@ export default function App() {
           </section>
 
           {/* Results Area */}
-          <section aria-label="Hasil Pencarian">
+          <section ref={resultsTopRef} aria-label="Hasil Pencarian">
             {/* Context Expansion Summary */}
             {previewContext && (
               <div className="mb-4 px-4.5 py-3.5 bg-white border border-[#E4E0D8] rounded-[10px]">
@@ -426,7 +560,7 @@ export default function App() {
                 />
                 <div className="flex-1 min-w-[220px]">
                   <p className="font-[family-name:var(--font-display)] text-[1.1rem] font-semibold text-[#18181B]">
-                    Menjalankan pencarian real-time (Batch #1 · Target {batchSize} DATA)...
+                    Menjalankan pencarian real-time (Halaman 1 · Target {batchSize} DATA)...
                   </p>
                   <p className="text-[14px] text-[#52525B]">
                     Memperluas konteks kueri dan mengambil data dari Google News RSS &amp; OpenAlex API.
@@ -449,7 +583,7 @@ export default function App() {
                   Siap mencari berita dan artikel ilmiah
                 </h2>
                 <p className="text-[14.5px] text-[#52525B] max-w-[65ch]">
-                  Pilih ukuran batch (25, 50, 75, atau 100 DATA) lalu tekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS (prioritas berita Indonesia &amp; global relevan) dan OpenAlex API akan digabung, dibersihkan dari duplikat lintas batch, lalu diberi skor relevansi 0&ndash;100.
+                  Pilih ukuran halaman (25, 50, 75, atau 100 DATA) lalu tekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS dan OpenAlex API akan dikumpulkan per halaman tanpa duplikasi dan dapat diekspor ke CSV maupun Excel (.XLSX).
                 </p>
               </div>
             )}
@@ -487,17 +621,18 @@ export default function App() {
               </div>
             )}
 
-            {/* Results Meta & Cards */}
+            {/* Results Meta, Export Toolbar & Cards */}
             {!isLoading && outcome && outcome.items.length > 0 && (
               <>
-                <div className="pb-3.5 mb-4.5 border-b border-[#E4E0D8] space-y-1.5">
+                <div className="pb-4 mb-4.5 border-b border-[#E4E0D8] space-y-2.5">
                   <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5">
                     <p className="text-[14.5px] font-semibold text-[#18181B] tabular-nums">
-                      Batch #{outcome.batchNumber} (Target {outcome.targetBatchSize} DATA) &middot; Total {outcome.totalFound} hasil (+{outcome.newItemsCount} baru di batch ini)
+                      Halaman {safePage} / {totalLoadedPages}
+                      {outcome.hasMore ? '+' : ''} (Data {pageStartIdx + 1}&ndash;{pageEndIdx}) &middot; Total {outcome.totalFound} hasil terkumpul (Batch #{outcome.batchNumber})
                       {' '}dalam {(outcome.durationMs / 1000).toFixed(2).replace('.', ',')} detik
                     </p>
                     <p className="text-[13px] text-[#71717A]">
-                      Diurutkan berdasarkan skor relevansi tertinggi
+                      Cache sesi lokal browser (tanpa database)
                     </p>
                   </div>
 
@@ -506,12 +641,12 @@ export default function App() {
                       Rincian:{' '}
                       {[
                         outcome.newsStatus !== 'skipped'
-                          ? outcome.newsError
+                          ? outcome.newsError && outcome.newsCount === 0
                             ? 'Berita: Gagal'
                             : `Berita: ${outcome.newsCount} hasil`
                           : '',
                         outcome.journalStatus !== 'skipped'
-                          ? outcome.journalError
+                          ? outcome.journalError && outcome.journalCount === 0
                             ? 'Jurnal OpenAlex: Gagal'
                             : `Jurnal OpenAlex: ${outcome.journalCount} hasil`
                           : ''
@@ -538,8 +673,8 @@ export default function App() {
                     {' · '}
                     <span>
                       {outcome.hasMore
-                        ? 'Tersedia batch berikutnya'
-                        : `Sumber habis (${outcome.exhaustedSources.join(', ') || 'semua sumber'})`}
+                        ? 'Data berikutnya tersedia (klik NEXT)'
+                        : `Data berikutnya tidak tersedia (${outcome.exhaustedSources.join(', ') || 'semua sumber habis'})`}
                     </span>
                   </p>
 
@@ -548,16 +683,71 @@ export default function App() {
                       {outcome.shortfallNote}
                     </p>
                   )}
+
+                  {/* Export Toolbar (CSV & Excel XLSX) */}
+                  <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white border border-[#E4E0D8] rounded-[10px] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label htmlFor="export-scope-select" className="text-[12.5px] font-semibold text-[#18181B] whitespace-nowrap">
+                        Cakupan Export:
+                      </label>
+                      <select
+                        id="export-scope-select"
+                        value={exportScope}
+                        onChange={(e) => {
+                          setExportScope(e.target.value as ExportScope);
+                          setExportNotice('');
+                        }}
+                        className="min-h-[40px] px-3 py-1.5 bg-[#F8F7F4] border border-[#CBC5B9] rounded-md text-[13px] font-medium text-[#18181B] cursor-pointer focus:border-[#1E3A8A] focus:outline-none"
+                      >
+                        <option value="CURRENT_PAGE">
+                          EXPORT HALAMAN INI (Hal {safePage}: Data {pageStartIdx + 1}&ndash;{pageEndIdx})
+                        </option>
+                        <option value="ALL_COLLECTED">
+                          EXPORT SELURUH HASIL TERKUMPUL ({outcome.totalFound} data)
+                        </option>
+                      </select>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleExport('csv')}
+                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border border-[#CBC5B9] rounded-md bg-white hover:bg-[#F1EFE9] text-[12.5px] font-semibold text-[#18181B] whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>EXPORT CSV</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleExport('xlsx')}
+                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border border-[#14532D] rounded-md bg-[#F0FDF4] hover:bg-[#14532D] text-[#14532D] hover:text-white text-[12.5px] font-semibold whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>EXPORT EXCEL (.XLSX)</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {exportNotice && (
+                    <p role="status" className="text-[13px] font-medium text-[#14532D]">
+                      {exportNotice}
+                    </p>
+                  )}
                 </div>
 
+                {/* Visible Page Cards */}
                 <div className="flex flex-col gap-4" aria-live="polite">
-                  {outcome.items.map((item) => (
+                  {visibleItems.map((item, idx) => (
                     <article
-                      key={`${item.category}-${item.id}-${item.url}`}
+                      key={`${item.category}-${item.id}-${item.url}-${pageStartIdx + idx}`}
                       className="p-4.5 sm:p-6 bg-white border border-[#E4E0D8] hover:border-[#CBC5B9] rounded-[10px] shadow-2xs transition-colors"
                     >
                       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5 mb-2.5">
                         <div className="flex flex-wrap items-center gap-1.5 text-[13px] text-[#71717A]">
+                          <span className="font-[family-name:var(--font-mono)] text-[12px] text-[#71717A] tabular-nums">
+                            #{pageStartIdx + idx + 1}
+                          </span>
+                          <span aria-hidden="true">&middot;</span>
                           <span
                             className={`font-semibold ${
                               item.category === 'JOURNAL' ? 'text-[#14532D]' : 'text-[#1E3A8A]'
@@ -651,8 +841,8 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Next Batch Controls */}
-                <div className="mt-6 pt-5 border-t border-[#E4E0D8] flex flex-wrap items-center justify-between gap-4">
+                {/* Pagination PREVIOUS | HALAMAN X / Y | NEXT */}
+                <div className="mt-6 pt-5 border-t border-[#E4E0D8] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="text-[13.5px] text-[#52525B] tabular-nums">
                     {isLoadingMore ? (
                       <span className="inline-flex items-center gap-2.5 font-medium text-[#18181B]">
@@ -660,20 +850,19 @@ export default function App() {
                           className="w-4 h-4 border-2 border-[#E4E0D8] border-t-[#1E3A8A] rounded-full animate-spin inline-block"
                           aria-hidden="true"
                         />
-                        Mengambil Batch #{outcome.batchNumber + 1} (Target {batchSize} DATA)...
-                      </span>
-                    ) : outcome.hasMore ? (
-                      <span>
-                        Menampilkan {outcome.totalFound} hasil tersimpan (Batch #{outcome.batchNumber}). Hasil batch sebelumnya tetap dipertahankan.
+                        Mengambil data berikutnya (Target {batchSize} DATA)...
                       </span>
                     ) : (
-                      <span className="font-medium text-[#52525B]">
-                        Semua data yang tersedia dari sumber ({outcome.exhaustedSources.join(', ') || 'sumber aktif'}) telah habis.
+                      <span>
+                        Data {pageStartIdx + 1}&ndash;{pageEndIdx} dari {outcome.totalFound} terkumpul.{' '}
+                        {!outcome.hasMore && safePage >= totalLoadedPages
+                          ? 'Data berikutnya tidak tersedia.'
+                          : 'Hasil halaman sebelumnya tetap tersimpan.'}
                       </span>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     {isLoadingMore ? (
                       <button
                         type="button"
@@ -683,20 +872,40 @@ export default function App() {
                         Batalkan
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={handleFetchNextBatch}
-                        disabled={!outcome.hasMore}
-                        className={`min-h-[48px] px-6 py-3 rounded-[10px] text-[13.5px] font-semibold tracking-[0.02em] whitespace-nowrap transition-colors ${
-                          outcome.hasMore
-                            ? 'bg-[#1E3A8A] hover:bg-[#172554] text-white cursor-pointer'
-                            : 'bg-[#F1EFE9] text-[#71717A] border border-[#E4E0D8] cursor-not-allowed'
-                        }`}
-                      >
-                        {outcome.hasMore
-                          ? `AMBIL BATCH BERIKUTNYA (${batchSize} DATA)`
-                          : 'SUMBER HABIS'}
-                      </button>
+                      <nav aria-label="Navigasi Halaman" className="w-full sm:w-auto flex items-center justify-between sm:justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={handlePreviousPage}
+                          disabled={!canGoPrev}
+                          className={`inline-flex items-center justify-center gap-1 min-h-[44px] px-4 py-2 rounded-[10px] border text-[13px] font-semibold tracking-[0.02em] whitespace-nowrap transition-colors ${
+                            canGoPrev
+                              ? 'bg-white border-[#CBC5B9] hover:bg-[#F1EFE9] text-[#18181B] cursor-pointer'
+                              : 'bg-[#F1EFE9] border-[#E4E0D8] text-[#71717A] cursor-not-allowed opacity-70'
+                          }`}
+                        >
+                          <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+                          <span>PREVIOUS</span>
+                        </button>
+
+                        <span className="px-3 py-2 text-[13px] font-semibold text-[#18181B] font-[family-name:var(--font-mono)] tabular-nums whitespace-nowrap">
+                          HALAMAN {safePage} / {totalLoadedPages}
+                          {outcome.hasMore ? '+' : ''}
+                        </span>
+
+                        <button
+                          type="button"
+                          onClick={handleNextPage}
+                          disabled={!canGoNext}
+                          className={`inline-flex items-center justify-center gap-1 min-h-[44px] px-4.5 py-2 rounded-[10px] text-[13px] font-semibold tracking-[0.02em] whitespace-nowrap transition-colors ${
+                            canGoNext
+                              ? 'bg-[#1E3A8A] hover:bg-[#172554] text-white cursor-pointer'
+                              : 'bg-[#F1EFE9] text-[#71717A] border border-[#E4E0D8] cursor-not-allowed'
+                          }`}
+                        >
+                          <span>NEXT</span>
+                          <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </nav>
                     )}
                   </div>
                 </div>
