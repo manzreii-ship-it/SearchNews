@@ -6,16 +6,20 @@
 import React, { useRef, useState } from 'react';
 import { Search, X, ExternalLink, Download, AlertTriangle } from 'lucide-react';
 import {
-  executeSearch,
   expandQueryContext,
+  fetchNextBatch,
+  getBatchSessionOutcome,
   sanitizeText,
+  startBatchSearch,
+  type BatchSearchOutcome,
+  type BatchSize,
   type ExpandedContext,
   type FilterMode,
-  type SearchOutcome,
   type SearchResultItem
 } from './searchEngine';
 
 const EXAMPLE_QUERIES = ['conflict', 'perang', 'AI', 'climate change', 'ekonomi'];
+const BATCH_OPTIONS: readonly BatchSize[] = [25, 50, 75, 100];
 
 function formatDisplayDate(item: SearchResultItem): string {
   if (item.publicationDate && /^\d{4}-\d{2}-\d{2}/.test(item.publicationDate)) {
@@ -35,11 +39,13 @@ function formatDisplayDate(item: SearchResultItem): string {
 export default function App() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('ALL');
+  const [batchSize, setBatchSize] = useState<BatchSize>(25);
   const [lastQuery, setLastQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [validationMsg, setValidationMsg] = useState('');
   const [previewContext, setPreviewContext] = useState<ExpandedContext | null>(null);
-  const [outcome, setOutcome] = useState<SearchOutcome | null>(null);
+  const [outcome, setOutcome] = useState<BatchSearchOutcome | null>(null);
   const [fatalError, setFatalError] = useState('');
 
   const abortRef = useRef<AbortController | null>(null);
@@ -53,13 +59,14 @@ export default function App() {
     setQuery('');
     setLastQuery('');
     setIsLoading(false);
+    setIsLoadingMore(false);
     setValidationMsg('');
     setPreviewContext(null);
     setOutcome(null);
     setFatalError('');
   }
 
-  async function runSearch(rawText: string, activeFilter: FilterMode) {
+  async function runInitialBatch(rawText: string, activeFilter: FilterMode, activeBatchSize: BatchSize) {
     const cleaned = sanitizeText(rawText);
     if (!cleaned) {
       setValidationMsg('Masukkan kata kunci terlebih dahulu sebelum menekan SEARCH.');
@@ -84,10 +91,11 @@ export default function App() {
 
     setPreviewContext(expandQueryContext(cleaned));
     setIsLoading(true);
+    setIsLoadingMore(false);
     setOutcome(null);
 
     try {
-      const result = await executeSearch(cleaned, activeFilter, controller.signal);
+      const result = await startBatchSearch(cleaned, activeFilter, activeBatchSize, controller.signal);
       if (controller.signal.aborted) return;
 
       abortRef.current = null;
@@ -118,16 +126,71 @@ export default function App() {
     }
   }
 
+  async function handleFetchNextBatch() {
+    if (!lastQuery || isLoading || isLoadingMore) return;
+
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsLoadingMore(true);
+    setFatalError('');
+
+    try {
+      const result = await fetchNextBatch(lastQuery, filter, batchSize, controller.signal);
+      if (controller.signal.aborted) return;
+
+      abortRef.current = null;
+      setIsLoadingMore(false);
+      setOutcome(result);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setIsLoadingMore(false);
+        return;
+      }
+      setIsLoadingMore(false);
+      setFatalError(err instanceof Error ? err.message : 'Terjadi kesalahan jaringan saat mengambil batch berikutnya.');
+    }
+  }
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    runSearch(query, filter);
+    runInitialBatch(query, filter, batchSize);
   }
 
   function handleFilterChange(nextFilter: FilterMode) {
     if (nextFilter === filter) return;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setIsLoading(false);
+    setIsLoadingMore(false);
     setFilter(nextFilter);
+
     if (lastQuery) {
-      runSearch(lastQuery, nextFilter);
+      setFatalError('');
+      const existingOutcome = getBatchSessionOutcome(lastQuery, nextFilter);
+      if (existingOutcome) {
+        const allFailed =
+          (nextFilter === 'ALL' && existingOutcome.newsError && existingOutcome.journalError) ||
+          (nextFilter === 'NEWS' && existingOutcome.newsError) ||
+          (nextFilter === 'JOURNAL' && existingOutcome.journalError);
+        if (allFailed && existingOutcome.items.length === 0) {
+          setOutcome(null);
+          setFatalError(
+            existingOutcome.newsError && existingOutcome.journalError
+              ? `${existingOutcome.newsError}. ${existingOutcome.journalError}`
+              : existingOutcome.newsError || existingOutcome.journalError || 'Gagal mengambil data.'
+          );
+        } else {
+          setOutcome(existingOutcome);
+        }
+      } else {
+        runInitialBatch(lastQuery, nextFilter, batchSize);
+      }
     }
   }
 
@@ -136,14 +199,17 @@ export default function App() {
       abortRef.current.abort();
       abortRef.current = null;
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   }
 
   const partialWarning =
-    outcome && filter === 'ALL' && (outcome.newsError || outcome.journalError)
-      ? outcome.newsError
-        ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex): Berhasil (${outcome.journalCount} hasil).`
-        : `Status Sumber — Jurnal (OpenAlex API): Gagal (${outcome.journalError}) · Berita (Google News RSS): Berhasil (${outcome.newsCount} hasil).`
+    outcome && (outcome.newsError || outcome.journalError) && outcome.items.length > 0
+      ? outcome.newsError && outcome.journalError
+        ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex API): Gagal (${outcome.journalError}). Menampilkan hasil tersimpan dari batch sebelumnya.`
+        : outcome.newsError
+          ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex): Berhasil (${outcome.journalCount} hasil).`
+          : `Status Sumber — Jurnal (OpenAlex API): Gagal (${outcome.journalError}) · Berita (Google News RSS): Berhasil (${outcome.newsCount} hasil).`
       : '';
 
   return (
@@ -228,13 +294,34 @@ export default function App() {
                   </button>
                 )}
               </div>
-              <button
-                type="submit"
-                disabled={isLoading}
-                className="min-h-[48px] px-7 py-3 rounded-[10px] bg-[#1E3A8A] hover:bg-[#172554] disabled:opacity-65 text-white text-[14px] font-semibold tracking-[0.03em] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                SEARCH
-              </button>
+
+              <div className="flex items-stretch gap-2.5 shrink-0">
+                <label htmlFor="batch-size-select" className="sr-only">
+                  Jumlah data per batch
+                </label>
+                <select
+                  id="batch-size-select"
+                  aria-label="Jumlah data per batch"
+                  value={batchSize}
+                  onChange={(e) => setBatchSize(Number(e.target.value) as BatchSize)}
+                  disabled={isLoading || isLoadingMore}
+                  className="min-h-[48px] px-3.5 py-3 bg-white border border-[#CBC5B9] rounded-[10px] text-[13.5px] font-semibold text-[#18181B] whitespace-nowrap cursor-pointer focus:border-[#1E3A8A] focus:outline-none disabled:opacity-65"
+                >
+                  {BATCH_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt} DATA
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="submit"
+                  disabled={isLoading || isLoadingMore}
+                  className="flex-1 sm:flex-initial min-h-[48px] px-7 py-3 rounded-[10px] bg-[#1E3A8A] hover:bg-[#172554] disabled:opacity-65 text-white text-[14px] font-semibold tracking-[0.03em] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  SEARCH
+                </button>
+              </div>
             </form>
 
             {/* Filter & Quick Examples */}
@@ -279,7 +366,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setQuery(ex);
-                        runSearch(ex, filter);
+                        runInitialBatch(ex, filter, batchSize);
                       }}
                       className="py-1 px-0.5 text-[#52525B] hover:text-[#1E3A8A] font-medium underline decoration-[#CBC5B9] hover:decoration-[#1E3A8A] underline-offset-3 cursor-pointer"
                     >
@@ -326,7 +413,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Loading State */}
+            {/* Loading State (Initial Batch) */}
             {isLoading && (
               <div
                 role="status"
@@ -339,7 +426,7 @@ export default function App() {
                 />
                 <div className="flex-1 min-w-[220px]">
                   <p className="font-[family-name:var(--font-display)] text-[1.1rem] font-semibold text-[#18181B]">
-                    Menjalankan pencarian real-time...
+                    Menjalankan pencarian real-time (Batch #1 · Target {batchSize} DATA)...
                   </p>
                   <p className="text-[14px] text-[#52525B]">
                     Memperluas konteks kueri dan mengambil data dari Google News RSS &amp; OpenAlex API.
@@ -362,7 +449,7 @@ export default function App() {
                   Siap mencari berita dan artikel ilmiah
                 </h2>
                 <p className="text-[14.5px] text-[#52525B] max-w-[65ch]">
-                  Pencarian hanya dijalankan saat Anda menekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS (prioritas berita Indonesia &amp; global relevan) dan OpenAlex API akan digabung, dibersihkan dari duplikat, lalu diberi skor relevansi 0&ndash;100.
+                  Pilih ukuran batch (25, 50, 75, atau 100 DATA) lalu tekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS (prioritas berita Indonesia &amp; global relevan) dan OpenAlex API akan digabung, dibersihkan dari duplikat lintas batch, lalu diberi skor relevansi 0&ndash;100.
                 </p>
               </div>
             )}
@@ -379,7 +466,7 @@ export default function App() {
                 <p className="text-[14.5px] text-[#991B1B] mb-4 max-w-[65ch]">{fatalError}</p>
                 <button
                   type="button"
-                  onClick={() => runSearch(lastQuery, filter)}
+                  onClick={() => runInitialBatch(lastQuery, filter, batchSize)}
                   className="min-h-[40px] px-4 py-2 border border-[#FECACA] rounded-md bg-white hover:bg-[#FEF2F2] text-[13.5px] font-semibold text-[#991B1B] cursor-pointer"
                 >
                   Coba Lagi
@@ -394,7 +481,8 @@ export default function App() {
                   Tidak ada hasil yang cocok
                 </h2>
                 <p className="text-[14.5px] text-[#52525B] max-w-[65ch]">
-                  Coba gunakan kata kunci yang lebih umum, ubah filter ke <strong>SEMUA</strong>, atau periksa ejaan kata kunci Anda.
+                  {outcome.shortfallNote ||
+                    'Coba gunakan kata kunci yang lebih umum, ubah filter ke SEMUA, atau periksa ejaan kata kunci Anda.'}
                 </p>
               </div>
             )}
@@ -402,33 +490,64 @@ export default function App() {
             {/* Results Meta & Cards */}
             {!isLoading && outcome && outcome.items.length > 0 && (
               <>
-                <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2 pb-3.5 mb-4.5 border-b border-[#E4E0D8]">
-                  <p className="text-[14.5px] font-semibold text-[#18181B] tabular-nums">
-                    Menampilkan {outcome.items.length} hasil{' '}
-                    {(() => {
-                      const statusSummary: string[] = [];
-                      if (outcome.newsStatus !== 'skipped') {
-                        statusSummary.push(
-                          outcome.newsError ? 'Berita: Gagal' : `Berita: ${outcome.newsCount} hasil`
-                        );
-                      }
-                      if (outcome.journalStatus !== 'skipped') {
-                        statusSummary.push(
-                          outcome.journalError
+                <div className="pb-3.5 mb-4.5 border-b border-[#E4E0D8] space-y-1.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5">
+                    <p className="text-[14.5px] font-semibold text-[#18181B] tabular-nums">
+                      Batch #{outcome.batchNumber} (Target {outcome.targetBatchSize} DATA) &middot; Total {outcome.totalFound} hasil (+{outcome.newItemsCount} baru di batch ini)
+                      {' '}dalam {(outcome.durationMs / 1000).toFixed(2).replace('.', ',')} detik
+                    </p>
+                    <p className="text-[13px] text-[#71717A]">
+                      Diurutkan berdasarkan skor relevansi tertinggi
+                    </p>
+                  </div>
+
+                  <p className="text-[13px] text-[#52525B] tabular-nums">
+                    <span>
+                      Rincian:{' '}
+                      {[
+                        outcome.newsStatus !== 'skipped'
+                          ? outcome.newsError
+                            ? 'Berita: Gagal'
+                            : `Berita: ${outcome.newsCount} hasil`
+                          : '',
+                        outcome.journalStatus !== 'skipped'
+                          ? outcome.journalError
                             ? 'Jurnal OpenAlex: Gagal'
                             : `Jurnal OpenAlex: ${outcome.journalCount} hasil`
-                        );
-                      }
-                      return statusSummary.length > 0 ? `(${statusSummary.join(' · ')}) ` : '';
-                    })()}
-                    dalam {(outcome.durationMs / 1000).toFixed(2).replace('.', ',')} detik
-                    {outcome.removedDuplicates > 0
-                      ? ` · ${outcome.removedDuplicates} duplikat dihapus`
-                      : ''}
+                          : ''
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                    {' · '}
+                    <span>
+                      Duplikat dilewati: {outcome.batchDuplicatesSkipped} batch ini ({outcome.removedDuplicates} total)
+                    </span>
+                    {outcome.sourcesSucceeded.length > 0 && (
+                      <>
+                        {' · '}
+                        <span>Sumber berhasil: {outcome.sourcesSucceeded.join(', ')}</span>
+                      </>
+                    )}
+                    {outcome.sourcesFailed.length > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-[#991B1B]">Sumber gagal: {outcome.sourcesFailed.join(', ')}</span>
+                      </>
+                    )}
+                    {' · '}
+                    <span>
+                      {outcome.hasMore
+                        ? 'Tersedia batch berikutnya'
+                        : `Sumber habis (${outcome.exhaustedSources.join(', ') || 'semua sumber'})`}
+                    </span>
                   </p>
-                  <p className="text-[13px] text-[#71717A]">
-                    Diurutkan berdasarkan skor relevansi tertinggi
-                  </p>
+
+                  {outcome.shortfallNote && (
+                    <p className="text-[13px] text-[#92400E] font-medium">
+                      {outcome.shortfallNote}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-col gap-4" aria-live="polite">
@@ -530,6 +649,56 @@ export default function App() {
                       </div>
                     </article>
                   ))}
+                </div>
+
+                {/* Next Batch Controls */}
+                <div className="mt-6 pt-5 border-t border-[#E4E0D8] flex flex-wrap items-center justify-between gap-4">
+                  <div className="text-[13.5px] text-[#52525B] tabular-nums">
+                    {isLoadingMore ? (
+                      <span className="inline-flex items-center gap-2.5 font-medium text-[#18181B]">
+                        <span
+                          className="w-4 h-4 border-2 border-[#E4E0D8] border-t-[#1E3A8A] rounded-full animate-spin inline-block"
+                          aria-hidden="true"
+                        />
+                        Mengambil Batch #{outcome.batchNumber + 1} (Target {batchSize} DATA)...
+                      </span>
+                    ) : outcome.hasMore ? (
+                      <span>
+                        Menampilkan {outcome.totalFound} hasil tersimpan (Batch #{outcome.batchNumber}). Hasil batch sebelumnya tetap dipertahankan.
+                      </span>
+                    ) : (
+                      <span className="font-medium text-[#52525B]">
+                        Semua data yang tersedia dari sumber ({outcome.exhaustedSources.join(', ') || 'sumber aktif'}) telah habis.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    {isLoadingMore ? (
+                      <button
+                        type="button"
+                        onClick={handleCancel}
+                        className="min-h-[44px] px-4.5 py-2 border border-[#CBC5B9] rounded-[10px] bg-white hover:bg-[#F1EFE9] text-[13.5px] font-semibold text-[#18181B] cursor-pointer"
+                      >
+                        Batalkan
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleFetchNextBatch}
+                        disabled={!outcome.hasMore}
+                        className={`min-h-[48px] px-6 py-3 rounded-[10px] text-[13.5px] font-semibold tracking-[0.02em] whitespace-nowrap transition-colors ${
+                          outcome.hasMore
+                            ? 'bg-[#1E3A8A] hover:bg-[#172554] text-white cursor-pointer'
+                            : 'bg-[#F1EFE9] text-[#71717A] border border-[#E4E0D8] cursor-not-allowed'
+                        }`}
+                      >
+                        {outcome.hasMore
+                          ? `AMBIL BATCH BERIKUTNYA (${batchSize} DATA)`
+                          : 'SUMBER HABIS'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </>
             )}

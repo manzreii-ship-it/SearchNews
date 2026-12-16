@@ -9,18 +9,21 @@
       id: 'conflict_war',
       triggers: [
         'conflict', 'konflik', 'perang', 'war', 'armed conflict', 'konflik bersenjata',
-        'invasi', 'invasion', 'geopolitik', 'geopolitical', 'geopolitical conflict',
-        'sengketa', 'dispute', 'ketegangan', 'tension', 'perselisihan', 'militer',
-        'pertikaian', 'sengketa wilayah', 'gencatan senjata', 'ceasefire', 'pertempuran'
+        'military conflict', 'konflik militer', 'territorial dispute', 'international conflict',
+        'konflik internasional', 'invasi', 'invasion', 'geopolitik', 'geopolitical',
+        'geopolitical conflict', 'sengketa', 'dispute', 'ketegangan', 'tension',
+        'perselisihan', 'militer', 'pertikaian', 'sengketa wilayah', 'gencatan senjata',
+        'ceasefire', 'pertempuran'
       ],
       idTerms: [
         'konflik', 'perang', 'ketegangan', 'sengketa', 'perselisihan',
-        'konflik bersenjata', 'invasi', 'geopolitik', 'keamanan',
-        'sengketa wilayah', 'militer', 'pertikaian'
+        'konflik bersenjata', 'konflik militer', 'sengketa wilayah', 'konflik internasional',
+        'invasi', 'geopolitik', 'keamanan', 'militer', 'pertikaian'
       ],
       enTerms: [
-        'conflict', 'war', 'armed conflict', 'dispute', 'tension',
-        'invasion', 'geopolitical conflict', 'security', 'military'
+        'conflict', 'war', 'armed conflict', 'military conflict', 'territorial dispute',
+        'geopolitical conflict', 'international conflict', 'dispute', 'tension',
+        'invasion', 'security', 'military'
       ]
     },
     {
@@ -400,7 +403,8 @@
   const REQUEST_TIMEOUT_MS = 8500;
   const DIRECT_RSS_TIMEOUT_MS = 2200;
   const RSS_ADAPTER_TIMEOUT_MS = 4500;
-  const RSS_MAX_RETRIES_ON_503 = 1;
+  const RSS_MAX_RETRIES_ON_503 = 2;
+  const RSS_BASE_BACKOFF_MS = 400;
 
   // OpenAlex Rate Limiter & Serialized Queue Config
   const OPENALEX_MAX_ACTIVE = 1;
@@ -412,11 +416,15 @@
 
   const CACHE_TTL_MS = 5 * 60 * 1000;
   const MAX_CACHE_ENTRIES = 30;
+  const VALID_BATCH_SIZES = [25, 50, 75, 100];
 
   const searchCache = new Map();
+  const rssUrlCache = new Map();
+  const inFlightRssRequests = new Map();
   const openAlexQueryCache = new Map();
   const inFlightOpenAlexRequests = new Map();
   const inFlightSearches = new Map();
+  const batchSessions = new Map();
   let preferredRssAdapter = null;
 
   function sanitizeText(str) {
@@ -598,7 +606,7 @@
       ...dynamicVariants
     ]).filter((term) => term.toLowerCase() !== lowerOriginal);
 
-    // Build bounded query variations for Google News RSS (max 4 queries)
+    // Build multi-wave ordered query variations for genuine Google News RSS batch pagination
     const newsQueries = [];
     const seenNewsQ = new Set();
     function pushNewsQuery(q, edition, label) {
@@ -611,49 +619,59 @@
       }
     }
 
-    // 1. Original query prioritized in Indonesian edition
-    pushNewsQuery(original, 'id', 'Kueri utama (ID)');
+    const quoteIfPhrase = (t) => (t.includes(' ') ? `"${t}"` : t);
+    const idPrimaryGroup = idTerms
+      .filter((t) => t.toLowerCase() !== lowerOriginal)
+      .slice(0, 4)
+      .map(quoteIfPhrase);
+    const idSecondaryGroup = idTerms.slice(4, 9).map(quoteIfPhrase);
+    const enPrimaryGroup = enTerms.slice(0, 4).map(quoteIfPhrase);
+    const enSecondaryGroup = enTerms.slice(4, 9).map(quoteIfPhrase);
 
-    // 2. Indonesian context expansion
-    if (idTerms.length > 0) {
-      const idGroup1 = idTerms
-        .filter((t) => t.toLowerCase() !== lowerOriginal)
-        .slice(0, 4)
-        .map((t) => (t.includes(' ') ? `"${t}"` : t));
-      if (idGroup1.length > 0) {
-        pushNewsQuery(idGroup1.join(' OR '), 'id', 'Ekspansi sinonim ID');
-      }
-      if (idTerms.length > 4) {
-        const idGroup2 = idTerms
-          .slice(4, 8)
-          .map((t) => (t.includes(' ') ? `"${t}"` : t));
-        if (idGroup2.length > 0) {
-          pushNewsQuery(idGroup2.join(' OR '), 'id', 'Konteks terkait ID');
-        }
-      }
+    // Wave 1: Primary Indonesian & International feeds
+    pushNewsQuery(original, 'id', 'Gelombang 1: Kueri utama (ID)');
+
+    if (idPrimaryGroup.length > 0) {
+      pushNewsQuery(idPrimaryGroup.join(' OR '), 'id', 'Gelombang 1: Ekspansi sinonim ID');
     } else if (dynamicVariants.length > 0) {
-      const dynOr = dynamicVariants
-        .slice(0, 3)
-        .map((t) => (t.includes(' ') ? `"${t}"` : t))
-        .join(' OR ');
-      pushNewsQuery(`${original} OR ${dynOr}`, 'id', 'Variasi token bilingual');
+      const dynOr = dynamicVariants.slice(0, 3).map(quoteIfPhrase).join(' OR ');
+      pushNewsQuery(`${original} OR ${dynOr}`, 'id', 'Gelombang 1: Variasi token bilingual');
     } else {
-      // Fallback contextual variation for completely unseen topics
-      pushNewsQuery(`${original} Indonesia`, 'id', 'Konteks berita Indonesia');
+      pushNewsQuery(`${original} Indonesia`, 'id', 'Gelombang 1: Konteks berita Indonesia');
     }
 
-    // 3. International relevant news (English edition)
-    if (enTerms.length > 0) {
-      const enGroup = enTerms
-        .slice(0, 4)
-        .map((t) => (t.includes(' ') ? `"${t}"` : t))
-        .join(' OR ');
-      pushNewsQuery(enGroup, 'en', 'Konteks internasional (EN)');
+    if (enPrimaryGroup.length > 0) {
+      pushNewsQuery(enPrimaryGroup.join(' OR '), 'en', 'Gelombang 1: Konteks internasional (EN-US)');
     } else if (dynamicVariants.length > 0) {
-      pushNewsQuery(dynamicVariants[0], 'en', 'Padanan internasional (EN)');
+      pushNewsQuery(dynamicVariants[0], 'en', 'Gelombang 1: Padanan internasional (EN-US)');
     } else {
-      pushNewsQuery(original, 'en', 'Berita internasional relevan');
+      pushNewsQuery(original, 'en', 'Gelombang 1: Berita internasional relevan (EN-US)');
     }
+
+    // Wave 2: Secondary context terms & 7-day window
+    if (idSecondaryGroup.length > 0) {
+      pushNewsQuery(idSecondaryGroup.join(' OR '), 'id', 'Gelombang 2: Konteks terkait lanjutan (ID)');
+    } else {
+      pushNewsQuery(`${original} terkini`, 'id', 'Gelombang 2: Berita terkini (ID)');
+    }
+
+    const enPrimaryExpr = enPrimaryGroup.length > 0 ? enPrimaryGroup.slice(0, 3).join(' OR ') : dynamicVariants[0] || original;
+    const idPrimaryExpr = idPrimaryGroup.length > 0 ? idPrimaryGroup.slice(0, 3).join(' OR ') : original;
+
+    pushNewsQuery(`(${idPrimaryExpr}) when:7d`, 'id', 'Gelombang 2: Rentang 7 hari (ID)');
+    if (enSecondaryGroup.length > 0) {
+      pushNewsQuery(enSecondaryGroup.join(' OR '), 'en', 'Gelombang 2: Ekspansi sinonim lanjutan (EN-US)');
+    } else {
+      pushNewsQuery(`(${enPrimaryExpr}) when:7d`, 'en', 'Gelombang 2: Rentang 7 hari (EN-US)');
+    }
+
+    // Wave 3: 30-day archive, regional editions (SG / GB), and 1-year window
+    pushNewsQuery(`(${idPrimaryExpr}) when:30d`, 'id', 'Gelombang 3: Arsip 30 hari (ID)');
+    pushNewsQuery(`(${enPrimaryExpr}) when:30d`, 'en', 'Gelombang 3: Arsip 30 hari (EN-US)');
+    pushNewsQuery(enPrimaryExpr, 'en-SG', 'Gelombang 3: Edisi regional Asia (EN-SG)');
+    pushNewsQuery(enPrimaryExpr, 'en-GB', 'Gelombang 3: Edisi internasional Eropa (EN-GB)');
+    pushNewsQuery(`${quoteIfPhrase(original)} when:1y`, 'id', 'Gelombang 4: Arsip 1 tahun (ID)');
+    pushNewsQuery(`(${enPrimaryExpr}) when:1y`, 'en', 'Gelombang 4: Arsip 1 tahun (EN-US)');
 
     // Build bounded query variations for OpenAlex (max 3 queries)
     const academicQueries = [];
@@ -668,7 +686,6 @@
       }
     }
 
-    // Bangun kueri gabungan bilingual (OR) untuk OpenAlex agar hemat kuota IP & bebas burst 429
     const acadTerms = uniqueCaseInsensitive([
       original,
       ...enTerms.slice(0, 4),
@@ -690,7 +707,7 @@
       dynamicVariants,
       allExpandedTerms,
       matchedTopicCount: topClusters.length,
-      newsQueries: newsQueries.slice(0, 4),
+      newsQueries: newsQueries.slice(0, 12),
       academicQueries: academicQueries.slice(0, 3)
     };
   }
@@ -750,6 +767,12 @@
 
   function buildGoogleNewsRssUrl(query, edition) {
     const encoded = encodeURIComponent(query);
+    if (edition === 'en-SG') {
+      return `https://news.google.com/rss/search?q=${encoded}&hl=en-SG&gl=SG&ceid=SG:en`;
+    }
+    if (edition === 'en-GB') {
+      return `https://news.google.com/rss/search?q=${encoded}&hl=en-GB&gl=GB&ceid=GB:en`;
+    }
     if (edition === 'en') {
       return `https://news.google.com/rss/search?q=${encoded}&hl=en-US&gl=US&ceid=US:en`;
     }
@@ -851,7 +874,7 @@
         timestamp: Number.isFinite(timestamp) ? timestamp : 0,
         description: description.slice(0, 320),
         citedByCount: 0,
-        edition
+        edition: edition === 'id' ? 'id' : 'en'
       });
     }
     return items.filter((item) => item.title && item.url);
@@ -921,7 +944,7 @@
           timestamp: Number.isFinite(timestamp) ? timestamp : 0,
           description: description.slice(0, 320),
           citedByCount: 0,
-          edition
+          edition: edition === 'id' ? 'id' : 'en'
         };
       })
       .filter((item) => item.title && item.url);
@@ -975,7 +998,59 @@
           timestamp: Number.isFinite(timestamp) ? timestamp : 0,
           description: description.slice(0, 320),
           citedByCount: 0,
-          edition
+          edition: edition === 'id' ? 'id' : 'en'
+        };
+      })
+      .filter((item) => item.title && item.url);
+  }
+
+  function parseFeed2JsonPayload(json, edition) {
+    if (!json || typeof json !== 'object' || !Array.isArray(json.items)) {
+      throw new Error('Adapter feed2json mengembalikan struktur non-RSS atau tidak valid');
+    }
+    return json.items
+      .map((entry) => {
+        const rawTitle = sanitizeText(entry.title || '');
+        const url = sanitizeUrl(entry.url || entry.link || '');
+        const guid = sanitizeText(entry.id || entry.guid || '');
+        let sourceName = sanitizeText(entry.author?.name || entry.authors?.[0]?.name || '');
+        let title = rawTitle;
+
+        const dashIdx = rawTitle.lastIndexOf(' - ');
+        if (dashIdx > 8) {
+          if (!sourceName) sourceName = rawTitle.slice(dashIdx + 3).trim();
+          title = rawTitle.slice(0, dashIdx).trim();
+        }
+        if (!sourceName) sourceName = 'Google News';
+
+        let description = stripHtmlToText(entry.summary || entry.content_html || entry.content_text || '');
+        if (description.toLowerCase().startsWith(title.toLowerCase())) {
+          description = description.slice(title.length).replace(/^[\s\-–—·]+/, '').trim();
+        }
+        if (!description || description.toLowerCase() === sourceName.toLowerCase()) {
+          description = `Berita terkait dari ${sourceName}. Klik BACA SUMBER untuk membaca liputan lengkap.`;
+        }
+
+        const pubDateRaw = sanitizeText(entry.date_published || '');
+        const timestamp = pubDateRaw ? Date.parse(pubDateRaw) : NaN;
+
+        return {
+          id: guid || url || title,
+          guid: guid || '',
+          category: 'NEWS',
+          categoryLabel: 'Berita',
+          title,
+          url,
+          doi: '',
+          sourceName,
+          journalName: '',
+          authors: [],
+          publicationYear: Number.isFinite(timestamp) ? new Date(timestamp).getFullYear() : null,
+          publicationDate: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : '',
+          timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+          description: description.slice(0, 320),
+          citedByCount: 0,
+          edition: edition === 'id' ? 'id' : 'en'
         };
       })
       .filter((item) => item.title && item.url);
@@ -992,7 +1067,9 @@
       );
       lastRes = res;
       if ((res.status === 503 || res.status === 502 || res.status === 504) && attempt < retryCount) {
-        const retryWaitMs = Math.min(1500, parseRetryAfterMs(res.headers?.get?.('Retry-After')) || 450 * (attempt + 1));
+        const exponentialMs = RSS_BASE_BACKOFF_MS * Math.pow(2, attempt);
+        const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('Retry-After'));
+        const retryWaitMs = Math.min(2000, Math.max(exponentialMs, retryAfterMs));
         await delayWithAbort(retryWaitMs, signal);
         continue;
       }
@@ -1054,7 +1131,7 @@
       name: 'AllOrigins Raw',
       async fetch(rssUrl, edition, signal) {
         const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`;
-        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 0);
+        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 1);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
         return parseGoogleNewsXml(text, edition);
@@ -1064,7 +1141,7 @@
       name: 'AllOrigins JSON',
       async fetch(rssUrl, edition, signal) {
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(rssUrl)}`;
-        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 0);
+        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 1);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const upstreamStatus = data?.status?.http_code;
@@ -1081,55 +1158,94 @@
       name: 'CodeTabs Proxy',
       async fetch(rssUrl, edition, signal) {
         const proxyUrl = `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`;
-        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 0);
+        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 1);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
         return parseGoogleNewsXml(text, edition);
+      }
+    },
+    {
+      name: 'Feed2Json Adapter',
+      async fetch(rssUrl, edition, signal) {
+        const proxyUrl = `https://feed2json.org/convert?url=${encodeURIComponent(rssUrl)}`;
+        const res = await fetchRssWithBoundedRetry(proxyUrl, RSS_ADAPTER_TIMEOUT_MS, signal, 1);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        return parseFeed2JsonPayload(data, edition);
       }
     }
   ];
 
   async function fetchRssUrlViaAdapters(rssUrl, edition, signal, sessionState) {
-    const customAdapter = buildCustomProxyAdapter();
-    const baseList = customAdapter
-      ? [RSS_ADAPTERS[0], customAdapter, ...RSS_ADAPTERS.slice(1)]
-      : RSS_ADAPTERS;
-    const orderedAdapters = preferredRssAdapter && baseList.includes(preferredRssAdapter)
-      ? [preferredRssAdapter, ...baseList.filter((a) => a !== preferredRssAdapter)]
-      : baseList;
-
-    const failures = [];
-    for (const adapter of orderedAdapters) {
-      if (signal && signal.aborted) {
-        throw new DOMException('Pencarian dibatalkan', 'AbortError');
-      }
-      if (sessionState && sessionState.deadAdapters.has(adapter.name)) {
-        continue;
-      }
-      try {
-        const items = await adapter.fetch(rssUrl, edition, signal);
-        if (adapter.name !== 'Custom CORS Proxy') {
-          preferredRssAdapter = adapter;
-        }
-        return { items, adapterName: adapter.name };
-      } catch (err) {
-        if (err && err.name === 'AbortError' && signal && signal.aborted) {
-          throw err;
-        }
-        const msg = err?.message || 'gagal';
-        if (
-          sessionState &&
-          (err?.isDailyLimit || /timeout/i.test(msg) || /HTTP 52\d/.test(msg))
-        ) {
-          sessionState.deadAdapters.add(adapter.name);
-        }
-        failures.push(`${adapter.name}: ${msg}`);
-      }
+    const cached = rssUrlCache.get(rssUrl);
+    if (cached && Date.now() - cached.createdAt <= CACHE_TTL_MS) {
+      return { items: cached.items, adapterName: cached.adapterName };
     }
 
-    throw new Error(
-      `Google News RSS tidak dapat diakses langsung oleh browser (kebijakan CORS atau proxy publik sedang dibatasi). Detail: ${failures.slice(0, 3).join(' | ')}`
-    );
+    const inFlightKey = `${edition}::${rssUrl}`;
+    const existing = inFlightRssRequests.get(inFlightKey);
+    if (existing && !signal) {
+      return await existing;
+    }
+
+    const runFetch = async () => {
+      const customAdapter = buildCustomProxyAdapter();
+      const baseList = customAdapter
+        ? [RSS_ADAPTERS[0], customAdapter, ...RSS_ADAPTERS.slice(1)]
+        : RSS_ADAPTERS;
+      const orderedAdapters = preferredRssAdapter && baseList.includes(preferredRssAdapter)
+        ? [preferredRssAdapter, ...baseList.filter((a) => a !== preferredRssAdapter)]
+        : baseList;
+
+      const failures = [];
+      for (const adapter of orderedAdapters) {
+        if (signal && signal.aborted) {
+          throw new DOMException('Pencarian dibatalkan', 'AbortError');
+        }
+        if (sessionState && sessionState.deadAdapters.has(adapter.name)) {
+          continue;
+        }
+        try {
+          const items = await adapter.fetch(rssUrl, edition, signal);
+          if (adapter.name !== 'Custom CORS Proxy') {
+            preferredRssAdapter = adapter;
+          }
+          if (rssUrlCache.size >= MAX_CACHE_ENTRIES * 4) {
+            const oldest = rssUrlCache.keys().next().value;
+            if (oldest) rssUrlCache.delete(oldest);
+          }
+          rssUrlCache.set(rssUrl, { items, adapterName: adapter.name, createdAt: Date.now() });
+          return { items, adapterName: adapter.name };
+        } catch (err) {
+          if (err && err.name === 'AbortError' && signal && signal.aborted) {
+            throw err;
+          }
+          const msg = err?.message || 'gagal';
+          if (
+            sessionState &&
+            (err?.isDailyLimit || /timeout/i.test(msg) || /HTTP 52\d/.test(msg))
+          ) {
+            sessionState.deadAdapters.add(adapter.name);
+          }
+          failures.push(`${adapter.name}: ${msg}`);
+        }
+      }
+
+      throw new Error(
+        `Google News RSS tidak dapat diakses langsung oleh browser (kebijakan CORS atau proxy publik sedang dibatasi). Detail: ${failures.slice(0, 3).join(' | ')}`
+      );
+    };
+
+    if (!signal) {
+      const p = runFetch();
+      inFlightRssRequests.set(inFlightKey, p);
+      try {
+        return await p;
+      } finally {
+        inFlightRssRequests.delete(inFlightKey);
+      }
+    }
+    return runFetch();
   }
 
   async function fetchGoogleNewsWithAdapters(queryObj, signal, sessionState) {
@@ -1138,15 +1254,16 @@
     return items;
   }
 
+  const GOOGLE_NEWS_TOPIC_FEEDS = [
+    { url: 'https://news.google.com/rss?hl=id&gl=ID&ceid=ID:id', edition: 'id' },
+    { url: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=id&gl=ID&ceid=ID:id', edition: 'id' },
+    { url: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en', edition: 'en' },
+    { url: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en', edition: 'en' }
+  ];
+
   // Alternatif endpoint resmi Google News (Top Headlines & Topic RSS) yang lebih jarang terkena 503 search-limit
   // HANYA mengembalikan artikel yang benar-benar cocok dengan kata kunci pencarian (never returns random news).
-  async function fetchGoogleNewsTopicFallback(context, signal, sessionState) {
-    const topicUrls = [
-      { url: 'https://news.google.com/rss?hl=id&gl=ID&ceid=ID:id', edition: 'id' },
-      { url: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=id&gl=ID&ceid=ID:id', edition: 'id' },
-      { url: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en', edition: 'en' }
-    ];
-
+  async function fetchGoogleNewsTopicFallback(context, signal, sessionState, startIndex = 0) {
     const matchPool = uniqueCaseInsensitive([
       context.original,
       ...context.tokens.filter((t) => t.length >= 3),
@@ -1156,7 +1273,9 @@
     ]);
 
     const matched = [];
-    for (const feed of topicUrls) {
+    let idx = startIndex;
+    for (; idx < GOOGLE_NEWS_TOPIC_FEEDS.length; idx++) {
+      const feed = GOOGLE_NEWS_TOPIC_FEEDS[idx];
       if (signal && signal.aborted) {
         throw new DOMException('Pencarian dibatalkan', 'AbortError');
       }
@@ -1172,7 +1291,7 @@
         if (err && err.name === 'AbortError' && signal && signal.aborted) throw err;
       }
     }
-    return matched;
+    return { items: matched, nextIndex: idx };
   }
 
   /* ============================================================================
@@ -1474,7 +1593,7 @@
     };
   }
 
-  async function fetchOpenAlexZeroCreditFallback(context, signal) {
+  async function fetchOpenAlexZeroCreditFallback(context, limit, signal) {
     const acTerms = uniqueCaseInsensitive([
       context.original,
       ...context.enTerms.slice(0, 2),
@@ -1514,7 +1633,7 @@
       }
     }
 
-    const candidates = Array.from(uniqueByTitle.values()).slice(0, 8);
+    const candidates = Array.from(uniqueByTitle.values()).slice(0, Math.min(15, limit || 25));
     if (candidates.length === 0) return [];
 
     const fields =
@@ -1540,26 +1659,35 @@
     return resolved.filter((item) => item && item.title && item.url);
   }
 
-  async function fetchOpenAlexForQuery(queryObj, context, signal) {
+  async function fetchOpenAlexForQuery(queryObj, options, context, signal) {
     const fields =
       'id,doi,title,display_name,publication_year,publication_date,primary_location,authorships,abstract_inverted_index,cited_by_count,type,language';
-    const apiUrl = `https://api.openalex.org/works?search=${encodeURIComponent(queryObj.query)}&per-page=25&sort=relevance_score:desc&select=${fields}`;
+    const safePage = Math.max(1, options?.page || 1);
+    const safePerPage = Math.max(1, Math.min(200, options?.perPage || 25));
+    const apiUrl = `https://api.openalex.org/works?search=${encodeURIComponent(queryObj.query)}&page=${safePage}&per-page=${safePerPage}&sort=relevance_score:desc&select=${fields}`;
 
     try {
       const data = await requestOpenAlexJson(apiUrl, signal);
       if (!data || !Array.isArray(data.results)) {
-        return { items: [], sourceNote: '' };
+        return { items: [], sourceNote: '', totalCount: 0, hasMorePages: false, usedZeroCreditFallback: false };
       }
       const items = data.results.map(normalizeOpenAlexWork).filter((item) => item.title && item.url);
-      return { items, sourceNote: '' };
+      const totalCount = typeof data.meta?.count === 'number' ? data.meta.count : null;
+      const hasMorePages =
+        data.results.length >= safePerPage &&
+        (totalCount === null || safePage * safePerPage < totalCount);
+      return { items, sourceNote: '', totalCount, hasMorePages, usedZeroCreditFallback: false };
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
-      if (err && err.status === 429 && context) {
-        const fallbackItems = await fetchOpenAlexZeroCreditFallback(context, signal);
+      if (err && err.status === 429 && context && options?.allowZeroCreditFallback) {
+        const fallbackItems = await fetchOpenAlexZeroCreditFallback(context, safePerPage, signal);
         if (fallbackItems.length > 0) {
           return {
             items: fallbackItems,
-            sourceNote: 'Menggunakan indeks 0-kredit OpenAlex (kuota pencarian harian IP terkena HTTP 429)'
+            sourceNote: 'Menggunakan indeks 0-kredit OpenAlex (kuota pencarian harian IP terkena HTTP 429)',
+            totalCount: fallbackItems.length,
+            hasMorePages: false,
+            usedZeroCreditFallback: true
           };
         }
         throw new Error(
@@ -1826,179 +1954,425 @@
 
   function clearAllCaches() {
     searchCache.clear();
+    rssUrlCache.clear();
+    inFlightRssRequests.clear();
     openAlexQueryCache.clear();
     inFlightOpenAlexRequests.clear();
     inFlightSearches.clear();
+    batchSessions.clear();
     preferredRssAdapter = null;
     openAlexQueue.resetStats();
   }
 
-  async function executeSearch(rawQuery, filterMode, signal) {
-    const context = expandQueryContext(rawQuery);
-    const cacheKey = context.original.toLowerCase();
-    const requestDedupKey = `${filterMode}::${cacheKey}`;
+  function normalizeBatchSize(size) {
+    const num = Number(size);
+    if (num === 50 || num === 75 || num === 100) return num;
+    return 25;
+  }
 
+  function createEmptyBatchSession(rawQuery, filterMode) {
+    const context = expandQueryContext(rawQuery);
+    const queryKey = context.original.toLowerCase();
+    return {
+      key: `${filterMode}::${queryKey}`,
+      queryKey,
+      filterMode,
+      context,
+      batchNumber: 0,
+      items: [],
+      pendingNewsBuffer: [],
+      pendingJournalBuffer: [],
+      seenDois: new Set(),
+      seenGuids: new Set(),
+      seenUrls: new Set(),
+      seenIdentityKeys: new Set(),
+      seenNormTitlesByCategory: { NEWS: [], JOURNAL: [] },
+      removedDuplicates: 0,
+      newsFeedCursor: 0,
+      newsTopicFallbackUsed: false,
+      newsExhausted: filterMode === 'JOURNAL',
+      openAlexNextPage: 1,
+      journalExhausted: filterMode === 'NEWS',
+      newsError: null,
+      journalError: null,
+      newsSourceNote: '',
+      journalSourceNote: '',
+      lastOutcome: null
+    };
+  }
+
+  function isAlreadySeenInSession(session, item) {
+    const normDoi = normalizeDoi(item.doi);
+    if (normDoi && session.seenDois.has(normDoi)) return true;
+
+    const normGuid = normalizeGuidForDedup(item.guid || item.id);
+    if (normGuid && session.seenGuids.has(normGuid)) return true;
+
+    const canonUrl = canonicalizeUrl(item.url);
+    if (canonUrl && session.seenUrls.has(canonUrl)) return true;
+
+    const normTitle = normalizeTitleForDedup(item.title);
+    if (normTitle) {
+      const identityKey = `${item.category}::${normTitle}`;
+      if (session.seenIdentityKeys.has(identityKey)) return true;
+      const catTitles = session.seenNormTitlesByCategory[item.category] || [];
+      for (let i = 0; i < catTitles.length; i++) {
+        if (titleTokenJaccard(normTitle, catTitles[i]) >= 0.9) return true;
+      }
+    }
+    return false;
+  }
+
+  function markSeenInSession(session, item) {
+    const normDoi = normalizeDoi(item.doi);
+    if (normDoi) session.seenDois.add(normDoi);
+
+    const normGuid = normalizeGuidForDedup(item.guid || item.id);
+    if (normGuid) session.seenGuids.add(normGuid);
+
+    const canonUrl = canonicalizeUrl(item.url);
+    if (canonUrl) session.seenUrls.add(canonUrl);
+
+    const normTitle = normalizeTitleForDedup(item.title);
+    if (normTitle) {
+      session.seenIdentityKeys.add(`${item.category}::${normTitle}`);
+      if (!session.seenNormTitlesByCategory[item.category]) {
+        session.seenNormTitlesByCategory[item.category] = [];
+      }
+      session.seenNormTitlesByCategory[item.category].push(normTitle);
+    }
+  }
+
+  function filterAndDedupeAgainstSession(session, candidates, expectedCategory) {
+    const categoryPure = candidates.filter((c) => c && c.category === expectedCategory && c.title && c.url);
+    const { items: intraDeduped, removedCount: intraRemoved } = deduplicateResults(categoryPure);
+
+    const fresh = [];
+    let crossRemoved = 0;
+
+    for (const item of intraDeduped) {
+      if (isAlreadySeenInSession(session, item)) {
+        crossRemoved++;
+      } else {
+        markSeenInSession(session, item);
+        fresh.push(item);
+      }
+    }
+
+    return { fresh, duplicateCount: intraRemoved + crossRemoved };
+  }
+
+  function getBatchSessionOutcome(rawQuery, filterMode) {
+    const context = expandQueryContext(rawQuery);
+    const key = `${filterMode}::${context.original.toLowerCase()}`;
+    return batchSessions.get(key)?.lastOutcome || null;
+  }
+
+  async function runBatchFetch(session, batchSize, signal) {
+    const startTime = Date.now();
+    const nextBatchNum = session.batchNumber + 1;
+    const needNews = session.filterMode === 'ALL' || session.filterMode === 'NEWS';
+    const needJournals = session.filterMode === 'ALL' || session.filterMode === 'JOURNAL';
+
+    const newsTargetForBatch =
+      session.filterMode === 'NEWS' ? batchSize : session.filterMode === 'ALL' ? Math.ceil(batchSize * 0.45) : 0;
+    const journalTargetForBatch =
+      session.filterMode === 'JOURNAL' ? batchSize : session.filterMode === 'ALL' ? batchSize - newsTargetForBatch : 0;
+
+    let batchDuplicatesSkipped = 0;
+    let roundNewsError = null;
+    let roundJournalError = null;
+    let newsAttemptedThisRound = false;
+
+    const newsTask = needNews
+      ? (async () => {
+          if (session.newsExhausted && session.pendingNewsBuffer.length === 0) return;
+
+          const rssSessionState = { deadAdapters: new Set() };
+          const errors = [];
+          const maxFeedsThisBatch = session.filterMode === 'NEWS' ? 4 : 3;
+          let feedsTriedThisBatch = 0;
+
+          while (
+            session.pendingNewsBuffer.length < newsTargetForBatch &&
+            session.newsFeedCursor < session.context.newsQueries.length &&
+            feedsTriedThisBatch < maxFeedsThisBatch
+          ) {
+            if (signal && signal.aborted) throw new DOMException('Pencarian dibatalkan', 'AbortError');
+            const batchSlice = session.context.newsQueries.slice(
+              session.newsFeedCursor,
+              Math.min(
+                session.context.newsQueries.length,
+                session.newsFeedCursor + Math.min(2, maxFeedsThisBatch - feedsTriedThisBatch)
+              )
+            );
+            if (batchSlice.length === 0) break;
+
+            newsAttemptedThisRound = true;
+            session.newsFeedCursor += batchSlice.length;
+            feedsTriedThisBatch += batchSlice.length;
+
+            const tasks = batchSlice.map((nq) => async () => {
+              try {
+                const items = await fetchGoogleNewsWithAdapters(nq, signal, rssSessionState);
+                return { ok: true, items };
+              } catch (err) {
+                if (err && err.name === 'AbortError') throw err;
+                return { ok: false, error: err?.message || 'Gagal mengakses Google News RSS' };
+              }
+            });
+
+            const results = await runWithConcurrency(tasks, 2);
+            for (const res of results) {
+              if (res.ok) {
+                const { fresh, duplicateCount } = filterAndDedupeAgainstSession(session, res.items, 'NEWS');
+                batchDuplicatesSkipped += duplicateCount;
+                session.pendingNewsBuffer.push(...fresh);
+              } else {
+                errors.push(res.error);
+              }
+            }
+
+            const hasLiveAdapter = rssSessionState.deadAdapters.size < RSS_ADAPTERS.length - 1;
+            if (session.pendingNewsBuffer.length === 0 && errors.length > 0 && !hasLiveAdapter) {
+              break;
+            }
+          }
+
+          if (
+            session.pendingNewsBuffer.length === 0 &&
+            !session.newsTopicFallbackUsed &&
+            (errors.length > 0 || session.newsFeedCursor >= session.context.newsQueries.length)
+          ) {
+            session.newsTopicFallbackUsed = true;
+            newsAttemptedThisRound = true;
+            const topicRes = await fetchGoogleNewsTopicFallback(session.context, signal, rssSessionState);
+            if (topicRes.items.length > 0) {
+              const { fresh, duplicateCount } = filterAndDedupeAgainstSession(session, topicRes.items, 'NEWS');
+              batchDuplicatesSkipped += duplicateCount;
+              session.pendingNewsBuffer.push(...fresh);
+              if (fresh.length > 0 && !session.newsSourceNote) {
+                session.newsSourceNote = 'Feed topik resmi Google News (terfilter kata kunci)';
+              }
+            }
+          }
+
+          if (
+            session.newsFeedCursor >= session.context.newsQueries.length &&
+            session.newsTopicFallbackUsed
+          ) {
+            session.newsExhausted = true;
+          }
+
+          if (session.pendingNewsBuffer.length === 0 && errors.length > 0 && newsAttemptedThisRound) {
+            roundNewsError = errors[0];
+          } else if (session.pendingNewsBuffer.length > 0) {
+            roundNewsError = null;
+          }
+          session.newsError = roundNewsError;
+        })()
+      : Promise.resolve();
+
+    const journalTask = needJournals
+      ? (async () => {
+          if (session.journalExhausted && session.pendingJournalBuffer.length === 0) return;
+
+          const acadQuery = session.context.academicQueries[0];
+          if (!acadQuery) {
+            session.journalExhausted = true;
+            return;
+          }
+
+          const maxPagesThisBatch = 2;
+          let pagesTried = 0;
+
+          while (
+            session.pendingJournalBuffer.length < journalTargetForBatch &&
+            !session.journalExhausted &&
+            pagesTried < maxPagesThisBatch
+          ) {
+            if (signal && signal.aborted) throw new DOMException('Pencarian dibatalkan', 'AbortError');
+            pagesTried++;
+            const currentPage = session.openAlexNextPage;
+
+            try {
+              const res = await fetchOpenAlexForQuery(
+                acadQuery,
+                {
+                  page: currentPage,
+                  perPage: batchSize,
+                  allowZeroCreditFallback: currentPage === 1 && session.items.filter((i) => i.category === 'JOURNAL').length === 0
+                },
+                session.context,
+                signal
+              );
+              session.openAlexNextPage = currentPage + 1;
+              if (res.sourceNote) session.journalSourceNote = res.sourceNote;
+
+              const { fresh, duplicateCount } = filterAndDedupeAgainstSession(session, res.items, 'JOURNAL');
+              batchDuplicatesSkipped += duplicateCount;
+              session.pendingJournalBuffer.push(...fresh);
+
+              if (!res.hasMorePages || res.usedZeroCreditFallback || res.items.length === 0) {
+                session.journalExhausted = true;
+              }
+              roundJournalError = null;
+            } catch (err) {
+              if (err && err.name === 'AbortError') throw err;
+              roundJournalError = err?.message || 'Gagal mengakses OpenAlex API';
+              break;
+            }
+          }
+
+          session.journalError = roundJournalError;
+        })()
+      : Promise.resolve();
+
+    const settled = await Promise.allSettled([newsTask, journalTask]);
+    for (const s of settled) {
+      if (s.status === 'rejected' && s.reason && s.reason.name === 'AbortError') {
+        throw s.reason;
+      }
+    }
+    if (settled[0].status === 'rejected' && needNews) {
+      roundNewsError = settled[0].reason?.message || 'Gagal mengakses Google News RSS';
+      session.newsError = roundNewsError;
+    }
+    if (settled[1].status === 'rejected' && needJournals) {
+      roundJournalError = settled[1].reason?.message || 'Gagal mengakses OpenAlex API';
+      session.journalError = roundJournalError;
+    }
+
+    for (const item of session.pendingNewsBuffer) {
+      item.relevanceScore = computeRelevanceScore(item, session.context);
+    }
+    for (const item of session.pendingJournalBuffer) {
+      item.relevanceScore = computeRelevanceScore(item, session.context);
+    }
+    session.pendingNewsBuffer.sort((a, b) => b.relevanceScore - a.relevanceScore || (b.timestamp || 0) - (a.timestamp || 0));
+    session.pendingJournalBuffer.sort((a, b) => b.relevanceScore - a.relevanceScore || (b.timestamp || 0) - (a.timestamp || 0));
+
+    const addedThisBatch = [];
+    if (session.filterMode === 'NEWS') {
+      addedThisBatch.push(...session.pendingNewsBuffer.splice(0, batchSize));
+    } else if (session.filterMode === 'JOURNAL') {
+      addedThisBatch.push(...session.pendingJournalBuffer.splice(0, batchSize));
+    } else {
+      const takeNewsCount = Math.min(newsTargetForBatch, session.pendingNewsBuffer.length);
+      addedThisBatch.push(...session.pendingNewsBuffer.splice(0, takeNewsCount));
+
+      const remainingNeeded = batchSize - addedThisBatch.length;
+      const takeJournalCount = Math.min(remainingNeeded, session.pendingJournalBuffer.length);
+      addedThisBatch.push(...session.pendingJournalBuffer.splice(0, takeJournalCount));
+
+      const stillNeeded = batchSize - addedThisBatch.length;
+      if (stillNeeded > 0 && session.pendingNewsBuffer.length > 0) {
+        addedThisBatch.push(...session.pendingNewsBuffer.splice(0, stillNeeded));
+      }
+    }
+
+    for (const item of addedThisBatch) {
+      item.batchAdded = nextBatchNum;
+      session.items.push(item);
+    }
+
+    session.removedDuplicates += batchDuplicatesSkipped;
+    const scoredAll = session.items
+      .map((item) => ({
+        ...item,
+        relevanceScore: computeRelevanceScore(item, session.context)
+      }))
+      .sort((a, b) => {
+        if (b.relevanceScore !== a.relevanceScore) return b.relevanceScore - a.relevanceScore;
+        return (b.timestamp || 0) - (a.timestamp || 0);
+      });
+    session.items = scoredAll;
+
+    if (addedThisBatch.length > 0 || (!roundNewsError && !roundJournalError)) {
+      session.batchNumber = nextBatchNum;
+    } else if (session.batchNumber === 0) {
+      session.batchNumber = 1;
+    }
+
+    const newsCount = scoredAll.filter((i) => i.category === 'NEWS').length;
+    const journalCount = scoredAll.filter((i) => i.category === 'JOURNAL').length;
+
+    const sourcesSucceeded = [];
+    const sourcesFailed = [];
+    if (needNews) {
+      if (roundNewsError && newsCount === 0) sourcesFailed.push('Google News RSS');
+      else if (roundNewsError && addedThisBatch.filter((i) => i.category === 'NEWS').length === 0) {
+        sourcesFailed.push('Google News RSS');
+      } else if (newsCount > 0) {
+        sourcesSucceeded.push('Google News RSS');
+      }
+    }
+    if (needJournals) {
+      if (roundJournalError && journalCount === 0) sourcesFailed.push('OpenAlex API');
+      else if (roundJournalError && addedThisBatch.filter((i) => i.category === 'JOURNAL').length === 0) {
+        sourcesFailed.push('OpenAlex API');
+      } else if (journalCount > 0) {
+        sourcesSucceeded.push('OpenAlex API');
+      }
+    }
+
+    const newsRemainingAvailable = needNews && (!session.newsExhausted || session.pendingNewsBuffer.length > 0);
+    const journalRemainingAvailable = needJournals && (!session.journalExhausted || session.pendingJournalBuffer.length > 0);
+    const exhaustedSources = [];
+    if (needNews && !newsRemainingAvailable) exhaustedSources.push('Google News RSS');
+    if (needJournals && !journalRemainingAvailable) exhaustedSources.push('OpenAlex API');
+
+    const hasMore = newsRemainingAvailable || journalRemainingAvailable;
+
+    let shortfallNote = '';
+    if (addedThisBatch.length > 0 && addedThisBatch.length < batchSize) {
+      const reasonParts = [];
+      if (sourcesFailed.length > 0) reasonParts.push(`kendala pada ${sourcesFailed.join(' & ')}`);
+      if (!hasMore) reasonParts.push('seluruh halaman/gelombang sumber yang tersedia sudah diambil');
+      const reasonText = reasonParts.length > 0 ? ` (${reasonParts.join('; ')})` : '';
+      shortfallNote = `Target batch ${batchSize} data, tersedia ${addedThisBatch.length} item unik baru pada batch ini${reasonText}.`;
+    }
+
+    const outcome = {
+      context: session.context,
+      items: scoredAll,
+      removedDuplicates: session.removedDuplicates,
+      durationMs: Date.now() - startTime,
+      newsCount,
+      journalCount,
+      newsStatus: !needNews ? 'skipped' : roundNewsError ? 'error' : newsCount > 0 ? 'ok' : 'empty',
+      journalStatus: !needJournals ? 'skipped' : roundJournalError ? 'error' : journalCount > 0 ? 'ok' : 'empty',
+      newsSourceNote: session.newsSourceNote,
+      journalSourceNote: session.journalSourceNote,
+      newsError: needNews ? roundNewsError : null,
+      journalError: needJournals ? roundJournalError : null,
+      batchNumber: session.batchNumber,
+      targetBatchSize: batchSize,
+      totalFound: scoredAll.length,
+      newItemsCount: addedThisBatch.length,
+      batchDuplicatesSkipped,
+      hasMore,
+      exhaustedSources,
+      sourcesSucceeded,
+      sourcesFailed,
+      shortfallNote
+    };
+
+    session.lastOutcome = outcome;
+    return outcome;
+  }
+
+  async function startBatchSearch(rawQuery, filterMode, batchSizeInput = 25, signal) {
+    const batchSize = normalizeBatchSize(batchSizeInput);
+    const session = createEmptyBatchSession(rawQuery, filterMode);
+    batchSessions.set(session.key, session);
+
+    const requestDedupKey = `start::${session.key}::${batchSize}`;
     if (!signal && inFlightSearches.has(requestDedupKey)) {
       return inFlightSearches.get(requestDedupKey);
     }
 
-    const runPromise = (async () => {
-      const startTime = Date.now();
-      const cached = getCacheEntry(cacheKey) || {};
-
-      const needNews = filterMode === 'ALL' || filterMode === 'NEWS';
-      const needJournals = filterMode === 'ALL' || filterMode === 'JOURNAL';
-
-      let newsItems = cached.newsItems || null;
-      let newsError = null;
-      let newsSourceNote = cached.newsSourceNote || '';
-      let journalItems = cached.journalItems || null;
-      let journalError = null;
-      let journalSourceNote = cached.journalSourceNote || '';
-
-      const newsTask = needNews && newsItems === null
-        ? (async () => {
-            const collected = [];
-            const errors = [];
-            const sessionState = { deadAdapters: new Set() };
-            const [firstQuery, ...restQueries] = context.newsQueries;
-            if (firstQuery) {
-              try {
-                const firstItems = await fetchGoogleNewsWithAdapters(firstQuery, signal, sessionState);
-                collected.push(...firstItems);
-              } catch (err) {
-                if (err && err.name === 'AbortError') throw err;
-                errors.push(err?.message || 'Gagal mengakses Google News RSS');
-              }
-            }
-
-            const hasLiveAdapterCandidate = sessionState.deadAdapters.size < RSS_ADAPTERS.length - 1;
-            if (restQueries.length > 0 && (errors.length === 0 || hasLiveAdapterCandidate)) {
-              const restTasks = restQueries.map((nq) => async () => {
-                try {
-                  const items = await fetchGoogleNewsWithAdapters(nq, signal, sessionState);
-                  return { ok: true, items };
-                } catch (err) {
-                  if (err && err.name === 'AbortError') throw err;
-                  return { ok: false, error: err?.message || 'Gagal mengakses Google News RSS' };
-                }
-              });
-              const outcomes = await runWithConcurrency(restTasks, 2);
-              for (const o of outcomes) {
-                if (o.ok) collected.push(...o.items);
-                else errors.push(o.error);
-              }
-            }
-
-            if (collected.length === 0 && errors.length > 0) {
-              // Fallback ke endpoint resmi Google News Top/Topic RSS dengan filter ketat kata kunci
-              const topicMatched = await fetchGoogleNewsTopicFallback(context, signal, sessionState);
-              if (topicMatched.length > 0) {
-                newsItems = topicMatched;
-                newsError = null;
-                newsSourceNote = 'Feed topik resmi Google News (terfilter kata kunci)';
-                return;
-              }
-              newsItems = [];
-              newsError = errors[0];
-            } else {
-              newsItems = collected;
-              newsError = null;
-            }
-          })()
-        : Promise.resolve();
-
-      const journalTask = needJournals && journalItems === null
-        ? (async () => {
-            const collected = [];
-            const errors = [];
-            const notes = [];
-            for (const aq of context.academicQueries) {
-              try {
-                const res = await fetchOpenAlexForQuery(aq, context, signal);
-                collected.push(...res.items);
-                if (res.sourceNote) notes.push(res.sourceNote);
-              } catch (err) {
-                if (err && err.name === 'AbortError') throw err;
-                errors.push(err?.message || 'Gagal mengakses OpenAlex API');
-              }
-            }
-            if (collected.length === 0 && errors.length > 0) {
-              journalItems = [];
-              journalError = errors[0];
-            } else {
-              journalItems = collected;
-              journalError = null;
-              journalSourceNote = notes[0] || '';
-            }
-          })()
-        : Promise.resolve();
-
-      const settled = await Promise.allSettled([newsTask, journalTask]);
-      for (const s of settled) {
-        if (s.status === 'rejected' && s.reason && s.reason.name === 'AbortError') {
-          throw s.reason;
-        }
-      }
-      if (settled[0].status === 'rejected' && needNews) {
-        newsItems = [];
-        newsError = settled[0].reason?.message || 'Gagal mengakses Google News RSS';
-      }
-      if (settled[1].status === 'rejected' && needJournals) {
-        journalItems = [];
-        journalError = settled[1].reason?.message || 'Gagal mengakses OpenAlex API';
-      }
-
-      // Jangan pernah menyimpan status error ke cache agar Coba Lagi / ganti filter selalu bisa mengulang permintaan
-      setCacheEntry(cacheKey, {
-        newsItems: newsError ? null : (needNews ? newsItems : (cached.newsItems || null)),
-        newsError: null,
-        newsSourceNote: newsError ? '' : newsSourceNote,
-        journalItems: journalError ? null : (needJournals ? journalItems : (cached.journalItems || null)),
-        journalError: null,
-        journalSourceNote: journalError ? '' : journalSourceNote
-      });
-
-      let combinedRaw = [];
-      if (needNews && Array.isArray(newsItems)) {
-        combinedRaw = combinedRaw.concat(newsItems);
-      }
-      if (needJournals && Array.isArray(journalItems)) {
-        combinedRaw = combinedRaw.concat(journalItems);
-      }
-
-      const { items: deduped, removedCount } = deduplicateResults(combinedRaw);
-      const scored = deduped
-        .map((item) => ({
-          ...item,
-          relevanceScore: computeRelevanceScore(item, context)
-        }))
-        .sort((a, b) => {
-          if (b.relevanceScore !== a.relevanceScore) {
-            return b.relevanceScore - a.relevanceScore;
-          }
-          return (b.timestamp || 0) - (a.timestamp || 0);
-        });
-
-      const newsCount = scored.filter((i) => i.category === 'NEWS').length;
-      const journalCount = scored.filter((i) => i.category === 'JOURNAL').length;
-
-      return {
-        context,
-        items: scored,
-        removedDuplicates: removedCount,
-        durationMs: Date.now() - startTime,
-        newsCount,
-        journalCount,
-        newsStatus: !needNews ? 'skipped' : newsError ? 'error' : newsCount > 0 ? 'ok' : 'empty',
-        journalStatus: !needJournals ? 'skipped' : journalError ? 'error' : journalCount > 0 ? 'ok' : 'empty',
-        newsSourceNote,
-        journalSourceNote,
-        newsError: needNews ? newsError : null,
-        journalError: needJournals ? journalError : null
-      };
-    })();
-
+    const runPromise = runBatchFetch(session, batchSize, signal);
     if (!signal) {
       inFlightSearches.set(requestDedupKey, runPromise);
       try {
@@ -2008,6 +2382,81 @@
       }
     }
     return runPromise;
+  }
+
+  async function fetchNextBatch(rawQuery, filterMode, batchSizeInput = 25, signal) {
+    const batchSize = normalizeBatchSize(batchSizeInput);
+    const context = expandQueryContext(rawQuery);
+    const key = `${filterMode}::${context.original.toLowerCase()}`;
+    let session = batchSessions.get(key);
+    if (!session) {
+      session = createEmptyBatchSession(rawQuery, filterMode);
+      batchSessions.set(key, session);
+    }
+
+    if (
+      (filterMode === 'NEWS' && session.newsExhausted && session.pendingNewsBuffer.length === 0) ||
+      (filterMode === 'JOURNAL' && session.journalExhausted && session.pendingJournalBuffer.length === 0) ||
+      (filterMode === 'ALL' &&
+        session.newsExhausted &&
+        session.journalExhausted &&
+        session.pendingNewsBuffer.length === 0 &&
+        session.pendingJournalBuffer.length === 0)
+    ) {
+      const prev = session.lastOutcome;
+      const exhaustedList = [];
+      if (filterMode === 'ALL' || filterMode === 'NEWS') exhaustedList.push('Google News RSS');
+      if (filterMode === 'ALL' || filterMode === 'JOURNAL') exhaustedList.push('OpenAlex API');
+
+      const exhaustedOutcome = {
+        ...(prev || {
+          context: session.context,
+          items: session.items,
+          removedDuplicates: session.removedDuplicates,
+          durationMs: 0,
+          newsCount: session.items.filter((i) => i.category === 'NEWS').length,
+          journalCount: session.items.filter((i) => i.category === 'JOURNAL').length,
+          newsStatus: filterMode === 'JOURNAL' ? 'skipped' : 'empty',
+          journalStatus: filterMode === 'NEWS' ? 'skipped' : 'empty',
+          newsSourceNote: session.newsSourceNote,
+          journalSourceNote: session.journalSourceNote,
+          newsError: null,
+          journalError: null,
+          sourcesSucceeded: [],
+          sourcesFailed: []
+        }),
+        targetBatchSize: batchSize,
+        batchNumber: session.batchNumber,
+        totalFound: session.items.length,
+        newItemsCount: 0,
+        batchDuplicatesSkipped: 0,
+        hasMore: false,
+        exhaustedSources: exhaustedList,
+        shortfallNote: 'Semua data dari sumber yang tersedia telah habis.'
+      };
+      session.lastOutcome = exhaustedOutcome;
+      return exhaustedOutcome;
+    }
+
+    const requestDedupKey = `next::${key}::${session.batchNumber + 1}::${batchSize}`;
+    if (!signal && inFlightSearches.has(requestDedupKey)) {
+      return inFlightSearches.get(requestDedupKey);
+    }
+
+    const runPromise = runBatchFetch(session, batchSize, signal);
+    if (!signal) {
+      inFlightSearches.set(requestDedupKey, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        inFlightSearches.delete(requestDedupKey);
+      }
+    }
+    return runPromise;
+  }
+
+  async function executeSearch(rawQuery, filterMode, signal) {
+    return startBatchSearch(rawQuery, filterMode, 25, signal);
   }
 
   /* ============================================================================
@@ -2034,7 +2483,6 @@
     const article = document.createElement('article');
     article.className = 'result-card';
 
-    // Header metadata line
     const cardHeader = document.createElement('div');
     cardHeader.className = 'card-header';
 
@@ -2073,7 +2521,6 @@
     cardHeader.appendChild(scoreSpan);
     article.appendChild(cardHeader);
 
-    // Title
     const titleEl = document.createElement('h2');
     titleEl.className = 'card-title';
     const titleLink = document.createElement('a');
@@ -2084,13 +2531,11 @@
     titleEl.appendChild(titleLink);
     article.appendChild(titleEl);
 
-    // Description
     const descEl = document.createElement('p');
     descEl.className = 'card-desc';
     descEl.textContent = item.description;
     article.appendChild(descEl);
 
-    // Journal academic metadata
     if (item.category === 'JOURNAL') {
       const acadGrid = document.createElement('dl');
       acadGrid.className = 'academic-meta';
@@ -2102,11 +2547,10 @@
         label.className = 'academic-label';
         label.textContent = 'Penulis: ';
         const val = document.createElement('span');
-        const authorDisplay =
+        val.textContent =
           item.authors.length > 3
             ? `${item.authors.slice(0, 3).join(', ')}, dkk.`
             : item.authors.join(', ');
-        val.textContent = authorDisplay;
         p.appendChild(label);
         p.appendChild(val);
         acadGrid.appendChild(p);
@@ -2155,7 +2599,6 @@
       article.appendChild(acadGrid);
     }
 
-    // Actions
     const actions = document.createElement('div');
     actions.className = 'card-actions';
 
@@ -2190,6 +2633,7 @@
     const searchForm = document.getElementById('search-form');
     const searchInput = document.getElementById('search-input');
     const clearBtn = document.getElementById('clear-btn');
+    const batchSelect = document.getElementById('batch-size-select');
     const searchBtn = document.getElementById('search-btn');
     const filterButtons = Array.from(document.querySelectorAll('.filter-btn'));
     const exampleButtons = Array.from(document.querySelectorAll('.example-link'));
@@ -2201,21 +2645,32 @@
     const sourceAlert = document.getElementById('source-alert');
     const resultsMeta = document.getElementById('results-meta');
     const resultsCount = document.getElementById('results-count');
+    const resultsDetail = document.getElementById('results-detail');
+    const resultsShortfall = document.getElementById('results-shortfall');
 
     const loadingState = document.getElementById('loading-state');
+    const loadingTitle = document.getElementById('loading-title');
     const cancelBtn = document.getElementById('cancel-btn');
     const idleState = document.getElementById('idle-state');
     const emptyState = document.getElementById('empty-state');
+    const emptyDesc = document.getElementById('empty-desc');
     const errorState = document.getElementById('error-state');
     const errorDesc = document.getElementById('error-desc');
     const retryBtn = document.getElementById('retry-btn');
     const resultsList = document.getElementById('results-list');
 
+    const batchPagination = document.getElementById('batch-pagination');
+    const batchPaginationStatus = document.getElementById('batch-pagination-status');
+    const loadMoreBtn = document.getElementById('load-more-btn');
+    const loadMoreCancelBtn = document.getElementById('load-more-cancel-btn');
+
     if (!searchForm || !searchInput) return;
 
     let currentFilter = 'ALL';
+    let currentBatchSize = normalizeBatchSize(batchSelect ? batchSelect.value : 25);
     let lastSubmittedQuery = '';
     let activeController = null;
+    let isBusyMore = false;
 
     function toggleClearBtn() {
       if (searchInput.value.trim().length > 0) {
@@ -2225,6 +2680,11 @@
       }
     }
 
+    function setControlsDisabled(disabled) {
+      searchBtn.disabled = disabled;
+      if (batchSelect) batchSelect.disabled = disabled;
+    }
+
     function hideAllStates() {
       loadingState.classList.add('hidden');
       idleState.classList.add('hidden');
@@ -2232,6 +2692,105 @@
       errorState.classList.add('hidden');
       sourceAlert.classList.add('hidden');
       resultsMeta.classList.add('hidden');
+      if (batchPagination) batchPagination.classList.add('hidden');
+    }
+
+    function renderOutcomeToDom(outcome, filterForView) {
+      hideAllStates();
+
+      const allFailed =
+        (filterForView === 'ALL' && outcome.newsError && outcome.journalError) ||
+        (filterForView === 'NEWS' && outcome.newsError) ||
+        (filterForView === 'JOURNAL' && outcome.journalError);
+
+      if (allFailed && outcome.items.length === 0) {
+        resultsList.replaceChildren();
+        errorDesc.textContent =
+          outcome.newsError && outcome.journalError
+            ? `${outcome.newsError}. ${outcome.journalError}`
+            : outcome.newsError || outcome.journalError;
+        errorState.classList.remove('hidden');
+        return;
+      }
+
+      if ((outcome.newsError || outcome.journalError) && outcome.items.length > 0) {
+        const partialMsg =
+          outcome.newsError && outcome.journalError
+            ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex API): Gagal (${outcome.journalError}). Menampilkan hasil tersimpan dari batch sebelumnya.`
+            : outcome.newsError
+              ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex): Berhasil (${outcome.journalCount} hasil).`
+              : `Status Sumber — Jurnal (OpenAlex API): Gagal (${outcome.journalError}) · Berita (Google News RSS): Berhasil (${outcome.newsCount} hasil).`;
+        sourceAlert.textContent = partialMsg;
+        sourceAlert.classList.remove('hidden');
+      }
+
+      if (outcome.items.length === 0) {
+        resultsList.replaceChildren();
+        if (emptyDesc) {
+          emptyDesc.textContent =
+            outcome.shortfallNote ||
+            'Coba gunakan kata kunci yang lebih umum, ubah filter ke SEMUA, atau periksa ejaan kata kunci Anda.';
+        }
+        emptyState.classList.remove('hidden');
+        return;
+      }
+
+      const seconds = (outcome.durationMs / 1000).toFixed(2).replace('.', ',');
+      resultsCount.textContent = `Batch #${outcome.batchNumber} (Target ${outcome.targetBatchSize} DATA) · Total ${outcome.totalFound} hasil (+${outcome.newItemsCount} baru di batch ini) dalam ${seconds} detik`;
+
+      const statusSummary = [];
+      if (outcome.newsStatus !== 'skipped') {
+        statusSummary.push(outcome.newsError ? 'Berita: Gagal' : `Berita: ${outcome.newsCount} hasil`);
+      }
+      if (outcome.journalStatus !== 'skipped') {
+        statusSummary.push(outcome.journalError ? 'Jurnal OpenAlex: Gagal' : `Jurnal OpenAlex: ${outcome.journalCount} hasil`);
+      }
+
+      const detailParts = [
+        statusSummary.length > 0 ? `Rincian: ${statusSummary.join(' · ')}` : '',
+        `Duplikat dilewati: ${outcome.batchDuplicatesSkipped} batch ini (${outcome.removedDuplicates} total)`,
+        outcome.sourcesSucceeded.length > 0 ? `Sumber berhasil: ${outcome.sourcesSucceeded.join(', ')}` : '',
+        outcome.sourcesFailed.length > 0 ? `Sumber gagal: ${outcome.sourcesFailed.join(', ')}` : '',
+        outcome.hasMore
+          ? 'Tersedia batch berikutnya'
+          : `Sumber habis (${outcome.exhaustedSources.join(', ') || 'semua sumber'})`
+      ].filter(Boolean);
+
+      if (resultsDetail) {
+        resultsDetail.textContent = detailParts.join(' · ');
+        resultsDetail.classList.remove('hidden');
+      }
+      if (resultsShortfall) {
+        if (outcome.shortfallNote) {
+          resultsShortfall.textContent = outcome.shortfallNote;
+          resultsShortfall.classList.remove('hidden');
+        } else {
+          resultsShortfall.classList.add('hidden');
+        }
+      }
+
+      resultsMeta.classList.remove('hidden');
+
+      const fragment = document.createDocumentFragment();
+      for (const item of outcome.items) {
+        fragment.appendChild(createResultCard(item));
+      }
+      resultsList.replaceChildren(fragment);
+
+      if (batchPagination && batchPaginationStatus && loadMoreBtn && loadMoreCancelBtn) {
+        batchPagination.classList.remove('hidden');
+        loadMoreCancelBtn.classList.add('hidden');
+        loadMoreBtn.classList.remove('hidden');
+        if (outcome.hasMore) {
+          batchPaginationStatus.textContent = `Menampilkan ${outcome.totalFound} hasil tersimpan (Batch #${outcome.batchNumber}). Hasil batch sebelumnya tetap dipertahankan.`;
+          loadMoreBtn.disabled = false;
+          loadMoreBtn.textContent = `AMBIL BATCH BERIKUTNYA (${currentBatchSize} DATA)`;
+        } else {
+          batchPaginationStatus.textContent = `Semua data yang tersedia dari sumber (${outcome.exhaustedSources.join(', ') || 'sumber aktif'}) telah habis.`;
+          loadMoreBtn.disabled = true;
+          loadMoreBtn.textContent = 'SUMBER HABIS';
+        }
+      }
     }
 
     function resetToIdle() {
@@ -2239,6 +2798,7 @@
         activeController.abort();
         activeController = null;
       }
+      isBusyMore = false;
       lastSubmittedQuery = '';
       searchInput.value = '';
       toggleClearBtn();
@@ -2247,10 +2807,10 @@
       resultsList.replaceChildren();
       hideAllStates();
       idleState.classList.remove('hidden');
-      searchBtn.disabled = false;
+      setControlsDisabled(false);
     }
 
-    async function performSearch(queryText) {
+    async function performInitialBatch(queryText) {
       const cleaned = sanitizeText(queryText);
       if (!cleaned) {
         validationError.textContent = 'Masukkan kata kunci terlebih dahulu sebelum menekan SEARCH.';
@@ -2276,10 +2836,13 @@
 
       hideAllStates();
       resultsList.replaceChildren();
+      if (loadingTitle) {
+        loadingTitle.textContent = `Menjalankan pencarian real-time (Batch #1 · Target ${currentBatchSize} DATA)...`;
+      }
       loadingState.classList.remove('hidden');
-      searchBtn.disabled = true;
+      setControlsDisabled(true);
+      isBusyMore = false;
 
-      // Render context expansion preview immediately
       const previewCtx = expandQueryContext(cleaned);
       if (previewCtx.allExpandedTerms.length > 0) {
         contextTerms.textContent = previewCtx.allExpandedTerms.slice(0, 14).join(', ');
@@ -2289,90 +2852,99 @@
       contextPanel.classList.remove('hidden');
 
       try {
-        const outcome = await executeSearch(cleaned, currentFilter, currentSignal);
+        const outcome = await startBatchSearch(cleaned, currentFilter, currentBatchSize, currentSignal);
         if (currentSignal.aborted) return;
 
-        loadingState.classList.add('hidden');
-        searchBtn.disabled = false;
+        setControlsDisabled(false);
         activeController = null;
-
-        const bothFailed =
-          (currentFilter === 'ALL' && outcome.newsError && outcome.journalError) ||
-          (currentFilter === 'NEWS' && outcome.newsError) ||
-          (currentFilter === 'JOURNAL' && outcome.journalError);
-
-        if (bothFailed && outcome.items.length === 0) {
-          errorDesc.textContent =
-            outcome.newsError && outcome.journalError
-              ? `${outcome.newsError}. ${outcome.journalError}`
-              : outcome.newsError || outcome.journalError;
-          errorState.classList.remove('hidden');
-          return;
-        }
-
-        // Partial source warning when one source failed while the other succeeded
-        if (currentFilter === 'ALL' && (outcome.newsError || outcome.journalError)) {
-          const partialMsg = outcome.newsError
-            ? `Status Sumber — Berita (Google News RSS): Gagal (${outcome.newsError}) · Jurnal (OpenAlex): Berhasil (${outcome.journalCount} hasil).`
-            : `Status Sumber — Jurnal (OpenAlex API): Gagal (${outcome.journalError}) · Berita (Google News RSS): Berhasil (${outcome.newsCount} hasil).`;
-          sourceAlert.textContent = partialMsg;
-          sourceAlert.classList.remove('hidden');
-        }
-
-        if (outcome.items.length === 0) {
-          emptyState.classList.remove('hidden');
-          return;
-        }
-
-        const seconds = (outcome.durationMs / 1000).toFixed(2).replace('.', ',');
-        const statusSummary = [];
-        if (outcome.newsStatus !== 'skipped') {
-          statusSummary.push(
-            outcome.newsError
-              ? 'Berita: Gagal'
-              : `Berita: ${outcome.newsCount} hasil`
-          );
-        }
-        if (outcome.journalStatus !== 'skipped') {
-          statusSummary.push(
-            outcome.journalError
-              ? 'Jurnal OpenAlex: Gagal'
-              : `Jurnal OpenAlex: ${outcome.journalCount} hasil`
-          );
-        }
-        const breakdown = statusSummary.length > 0 ? ` (${statusSummary.join(' · ')})` : '';
-        const dedupNote =
-          outcome.removedDuplicates > 0
-            ? ` · ${outcome.removedDuplicates} duplikat dihapus`
-            : '';
-        resultsCount.textContent = `Menampilkan ${outcome.items.length} hasil${breakdown} dalam ${seconds} detik${dedupNote}`;
-        resultsMeta.classList.remove('hidden');
-
-        const fragment = document.createDocumentFragment();
-        for (const item of outcome.items) {
-          fragment.appendChild(createResultCard(item));
-        }
-        resultsList.replaceChildren(fragment);
+        renderOutcomeToDom(outcome, currentFilter);
       } catch (err) {
         if (err && err.name === 'AbortError') {
           loadingState.classList.add('hidden');
-          searchBtn.disabled = false;
+          setControlsDisabled(false);
           if (!resultsList.hasChildNodes()) {
             idleState.classList.remove('hidden');
           }
           return;
         }
         loadingState.classList.add('hidden');
-        searchBtn.disabled = false;
+        setControlsDisabled(false);
         errorDesc.textContent = err?.message || 'Terjadi kesalahan jaringan saat mengambil data.';
         errorState.classList.remove('hidden');
       }
     }
 
+    async function performNextBatch() {
+      if (!lastSubmittedQuery || isBusyMore) return;
+
+      if (activeController) {
+        activeController.abort();
+      }
+      activeController = new AbortController();
+      const currentSignal = activeController.signal;
+
+      isBusyMore = true;
+      setControlsDisabled(true);
+
+      if (batchPaginationStatus && loadMoreBtn && loadMoreCancelBtn) {
+        const spinner = document.createElement('span');
+        spinner.className = 'spinner spinner-inline';
+        spinner.setAttribute('aria-hidden', 'true');
+        const msg = document.createElement('span');
+        msg.textContent = `Mengambil batch berikutnya (Target ${currentBatchSize} DATA)...`;
+        batchPaginationStatus.replaceChildren(spinner, msg);
+        loadMoreBtn.classList.add('hidden');
+        loadMoreCancelBtn.classList.remove('hidden');
+      }
+
+      try {
+        const outcome = await fetchNextBatch(lastSubmittedQuery, currentFilter, currentBatchSize, currentSignal);
+        if (currentSignal.aborted) return;
+
+        isBusyMore = false;
+        setControlsDisabled(false);
+        activeController = null;
+        renderOutcomeToDom(outcome, currentFilter);
+      } catch (err) {
+        isBusyMore = false;
+        setControlsDisabled(false);
+        if (err && err.name === 'AbortError') {
+          const prev = getBatchSessionOutcome(lastSubmittedQuery, currentFilter);
+          if (prev) renderOutcomeToDom(prev, currentFilter);
+          return;
+        }
+        sourceAlert.textContent = err?.message || 'Gagal mengambil batch berikutnya.';
+        sourceAlert.classList.remove('hidden');
+        const prev = getBatchSessionOutcome(lastSubmittedQuery, currentFilter);
+        if (prev) renderOutcomeToDom(prev, currentFilter);
+      }
+    }
+
     searchForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      performSearch(searchInput.value);
+      performInitialBatch(searchInput.value);
     });
+
+    if (batchSelect) {
+      batchSelect.addEventListener('change', () => {
+        currentBatchSize = normalizeBatchSize(batchSelect.value);
+      });
+    }
+
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', () => {
+        performNextBatch();
+      });
+    }
+
+    if (loadMoreCancelBtn) {
+      loadMoreCancelBtn.addEventListener('click', () => {
+        if (activeController) {
+          activeController.abort();
+          activeController = null;
+        }
+      });
+    }
 
     searchInput.addEventListener('input', () => {
       toggleClearBtn();
@@ -2396,7 +2968,7 @@
 
     retryBtn.addEventListener('click', () => {
       if (lastSubmittedQuery) {
-        performSearch(lastSubmittedQuery);
+        performInitialBatch(lastSubmittedQuery);
       }
     });
 
@@ -2410,6 +2982,13 @@
         const nextFilter = btn.dataset.filter;
         if (!nextFilter || nextFilter === currentFilter) return;
 
+        if (activeController) {
+          activeController.abort();
+          activeController = null;
+        }
+        isBusyMore = false;
+        setControlsDisabled(false);
+
         currentFilter = nextFilter;
         for (const b of filterButtons) {
           const isActive = b === btn;
@@ -2418,7 +2997,12 @@
         }
 
         if (lastSubmittedQuery) {
-          performSearch(lastSubmittedQuery);
+          const existingOutcome = getBatchSessionOutcome(lastSubmittedQuery, currentFilter);
+          if (existingOutcome) {
+            renderOutcomeToDom(existingOutcome, currentFilter);
+          } else {
+            performInitialBatch(lastSubmittedQuery);
+          }
         }
       });
     }
@@ -2429,7 +3013,7 @@
         if (!q) return;
         searchInput.value = q;
         toggleClearBtn();
-        performSearch(q);
+        performInitialBatch(q);
       });
     }
 
@@ -2448,6 +3032,8 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       CONTEXT_CLUSTERS,
+      VALID_BATCH_SIZES,
+      normalizeBatchSize,
       expandQueryContext,
       deduplicateResults,
       computeRelevanceScore,
@@ -2459,10 +3045,14 @@
       validateRssTextPayload,
       parseGoogleNewsXml,
       parseRss2JsonPayload,
+      parseFeed2JsonPayload,
       parseRetryAfterMs,
       normalizeOpenAlexWork,
       openAlexQueue,
       clearAllCaches,
+      getBatchSessionOutcome,
+      startBatchSearch,
+      fetchNextBatch,
       executeSearch,
       sanitizeUrl,
       stripHtmlToText

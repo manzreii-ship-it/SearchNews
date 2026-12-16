@@ -88,9 +88,18 @@
                 &times;
               </button>
             </div>
-            <button type="submit" id="search-btn" class="search-btn">
-              SEARCH
-            </button>
+            <div class="search-action-group">
+              <label for="batch-size-select" class="visually-hidden">Jumlah data per batch</label>
+              <select id="batch-size-select" class="batch-select" aria-label="Jumlah data per batch">
+                <option value="25" selected>25 DATA</option>
+                <option value="50">50 DATA</option>
+                <option value="75">75 DATA</option>
+                <option value="100">100 DATA</option>
+              </select>
+              <button type="submit" id="search-btn" class="search-btn">
+                SEARCH
+              </button>
+            </div>
           </form>
 
           <div class="controls-bar">
@@ -154,8 +163,12 @@
 
           <!-- Results Count Summary -->
           <div id="results-meta" class="results-meta hidden" aria-live="polite">
-            <p id="results-count" class="results-count"></p>
-            <p id="results-sort-note" class="results-sort-note">Diurutkan berdasarkan skor relevansi tertinggi</p>
+            <div class="results-meta-top">
+              <p id="results-count" class="results-count"></p>
+              <p id="results-sort-note" class="results-sort-note">Diurutkan berdasarkan skor relevansi tertinggi</p>
+            </div>
+            <p id="results-detail" class="results-detail hidden"></p>
+            <p id="results-shortfall" class="results-shortfall hidden"></p>
           </div>
 
           <!-- Loading State -->
@@ -174,7 +187,7 @@
           <div id="idle-state" class="state-box idle-state">
             <h2 class="state-title">Siap mencari berita dan artikel ilmiah</h2>
             <p class="state-desc">
-              Pencarian hanya dijalankan saat Anda menekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS (prioritas berita Indonesia &amp; global relevan) dan OpenAlex API akan digabung, dibersihkan dari duplikat, lalu diberi skor relevansi 0&ndash;100.
+              Pilih ukuran batch (25, 50, 75, atau 100 DATA) lalu tekan tombol <strong>SEARCH</strong>. Hasil dari Google News RSS (prioritas berita Indonesia &amp; global relevan) dan OpenAlex API akan digabung, dibersihkan dari duplikat lintas batch, lalu diberi skor relevansi 0&ndash;100.
             </p>
           </div>
 
@@ -195,6 +208,19 @@
 
           <!-- Results List -->
           <div id="results-list" class="results-list" aria-live="polite"></div>
+
+          <!-- Next Batch Pagination Bar -->
+          <div id="batch-pagination" class="batch-pagination hidden">
+            <div id="batch-pagination-status" class="batch-pagination-status"></div>
+            <div class="batch-pagination-actions">
+              <button type="button" id="load-more-btn" class="load-more-btn">
+                AMBIL BATCH BERIKUTNYA
+              </button>
+              <button type="button" id="load-more-cancel-btn" class="cancel-btn hidden">
+                Batalkan
+              </button>
+            </div>
+          </div>
         </div>
       </section>
     </main>
